@@ -278,7 +278,13 @@ Not strictly an ingress — flashcardGenerator initiates the call. Hits the Anki
 
 ## 9. Module boundaries
 
-The informal rule today is: **`modules/` never imports from `backend/`**. Services in `backend/services/` may import from `modules/`. The frontend only knows about `backend/api/v1/` routes — never services or modules directly. The CLI shares modules but not services.
+**The rule (formalised in M4):**
+
+- `modules/` = **pure processing.** Each file talks to an external SDK or the filesystem. It never imports `fastapi`, `backend.*`, or any SQLAlchemy session. A `modules/` function returns a value; it does not write to the database.
+- `backend/` = **HTTP, persistence, orchestration.** `backend/api/v1/` owns request/response shapes; `backend/services/` orchestrates work and owns the SQLAlchemy session lifetime; `backend/db/` owns the engine and ORM models. `backend/` may import `modules/` freely.
+- The dependency direction is one-way: nothing under `backend/` is imported by `modules/`.
+- The frontend talks to `backend/api/v1/` only — never services, never modules.
+- The CLI (`cli.py`, post-M4 the only CLI surface) shares `modules/` and `utils/pipeline.py` but does not touch `backend/`.
 
 ```
 frontend/  →  backend/api/v1/   →  backend/services/   →  modules/
@@ -287,9 +293,30 @@ frontend/  →  backend/api/v1/   →  backend/services/   →  modules/
                                    backend/db/  (ORM)
 ```
 
-A common violation pattern to watch for: a module file that imports `from backend.db.models import ...` to "save the result directly." Whenever you see that, the right fix is to make the module return a value and have the caller (a service) write to the DB.
+### Audit (M4)
 
-ROADMAP M4 will formalize this rule with an automated check (likely an `import-linter` config or a pytest that walks the AST of `modules/` and rejects `backend.*` imports). Today the rule is informal and enforced by review.
+Three greps over `modules/`, all expected to return zero hits:
+
+```bash
+$ grep -rn "from fastapi\|import fastapi" modules/ --include='*.py'
+# (zero hits)
+
+$ grep -rn "from backend\.\|import backend\." modules/ --include='*.py'
+# (zero hits)
+
+$ grep -rn "from sqlalchemy\|import sqlalchemy" modules/ --include='*.py'
+# (zero hits)
+```
+
+As of M4, all three greps return zero hits — the boundary holds. M4 documents the rule but does not introduce automated enforcement; that remains future work.
+
+### Common violation pattern to watch for
+
+A module file that imports `from backend.db.models import ...` to "save the result directly." Whenever you see that, the right fix is to make the module return a value and have the caller (a service) write to the DB. The same pattern would apply to a `modules/` file calling `from fastapi import HTTPException` to "raise a typed HTTP error" — the right fix is to raise a domain exception and let the service translate it.
+
+### Future work (Elevate, not in M4)
+
+The ROADMAP M4 entry mentions formalising this rule with an automated check — either an [`import-linter`](https://import-linter.readthedocs.io/) config (declarative `[tool.importlinter.contracts]` blocks) or a pytest that walks the AST of `modules/` and rejects `backend.*`/`fastapi`/`sqlalchemy` imports. M4 lands the rule and the audit; automated enforcement is deferred. Trigger to upgrade: a future contributor accidentally introduces a violation that review misses.
 
 ---
 
