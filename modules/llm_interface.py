@@ -28,6 +28,7 @@ from config.settings import (
     LLM_CONFIG,
     OPENAI_API_KEY,
 )
+from modules.pdf_processor import PDFProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -436,8 +437,6 @@ class LLMInterface:
             )
         else:
             # Fall back to text extraction for other providers
-            from modules.pdf_processor import PDFProcessor
-
             processor = PDFProcessor()
             chunks, metadata = processor.process_pdf(str(pdf_path))
 
