@@ -11,21 +11,25 @@ from backend.db.database import SessionLocal, init_db
 from backend.db.models import Session as DBSession
 from backend.db.models import SessionStatus
 from backend.services.prompt_service import seed_initial_prompts
-from config.settings import EXPORTS_DIR
+from config.settings import CORS_ALLOWED_ORIGINS, EXPORTS_DIR
 
 
 def recover_stuck_sessions():
     """Reset any sessions stuck in 'processing' state from a previous crash/restart."""
     db = SessionLocal()
     try:
-        stuck = db.query(DBSession).filter(
-            DBSession.status == SessionStatus.PROCESSING.value
-        ).all()
+        stuck = (
+            db.query(DBSession)
+            .filter(DBSession.status == SessionStatus.PROCESSING.value)
+            .all()
+        )
         for session in stuck:
             session.status = SessionStatus.FAILED.value
         if stuck:
             db.commit()
-            print(f"Recovered {len(stuck)} stuck session(s) from 'processing' to 'failed'")
+            print(
+                f"Recovered {len(stuck)} stuck session(s) from 'processing' to 'failed'"
+            )
     finally:
         db.close()
 
@@ -48,15 +52,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configure CORS
+# Configure CORS — allowed origins are sourced from `config.settings`
+# (env-driven via `CORS_ALLOWED_ORIGINS`, with sensible local-dev defaults
+# for Vite on :5173 and Docker frontend on :3000). See `.env.template`.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",   # Vite dev server
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",   # Docker frontend
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
