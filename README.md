@@ -36,6 +36,16 @@ The system consists of several components:
 3. **Card Generation**: Creates flashcards from extracted content
 4. **Anki Integration**: Formats and exports cards for Anki
 
+## Documentation
+
+In-depth references for contributors and operators:
+
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — Top-down map: directories, services, API routes, persistence boundaries, and ingress points (CLI, web UI, AnkiConnect).
+- [FLOW.md](./FLOW.md) — Request lifecycles: sequence diagrams for the three ingestion paths (PDF native, PDF text-extracted, markdown ZIP with images), the session state machine, and the prompt-evolution feedback loop.
+- [ROADMAP.md](./ROADMAP.md) — Milestone-by-milestone improvement plan and what's explicitly deferred.
+- [docs/decisions/](./docs/decisions/) — Architecture Decision Records explaining *why* each major design choice exists (dual-provider LLM strategy, native PDF default, prompt-evolution loop, frontend stack).
+- [learning-docs/](./learning-docs/) — Concept primers and best-practice notes; new contributors should read `01-end-to-end-flow.md` and `02-two-ingestion-paths.md` before touching the codebase.
+
 ## Installation
 
 ### Option 1: Docker (Recommended)
