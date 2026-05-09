@@ -117,9 +117,15 @@ export const exportApi = {
 };
 
 // Images API
+//
+// Both helpers `encodeURIComponent` the filename so callers can pass raw
+// strings (with spaces, slashes, etc.) consistently. Earlier `getImageUrl`
+// silently skipped encoding — that worked for ASCII-only stored filenames but
+// produced malformed URLs for any filename containing reserved characters,
+// and was inconsistent with `getOriginalImageUrl` (M6 deferred Finding #14).
 export const imagesApi = {
   getImageUrl: (sessionId: number, filename: string) =>
-    `${API_BASE_URL}/images/${sessionId}/${filename}`,
+    `${API_BASE_URL}/images/${sessionId}/${encodeURIComponent(filename)}`,
   getOriginalImageUrl: (sessionId: number, filename: string) =>
     `${API_BASE_URL}/images/${sessionId}/original/${encodeURIComponent(filename)}`,
 };

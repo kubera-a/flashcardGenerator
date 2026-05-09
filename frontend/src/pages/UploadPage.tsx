@@ -2,7 +2,10 @@ import { useState, useCallback } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { sessionsApi } from '../api/client';
-import type { PDFPreviewResponse, PDFPageThumbnail, MarkdownPreviewResponse } from '../types';
+import type { PDFPreviewResponse, MarkdownPreviewResponse } from '../types';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { PdfPreviewStep } from './upload/PdfPreviewStep';
+import { MarkdownPreviewStep } from './upload/MarkdownPreviewStep';
 
 type UploadStep = 'upload' | 'preview' | 'generating';
 type FileType = 'pdf' | 'markdown';
@@ -19,9 +22,8 @@ export default function UploadPage() {
   const [selectedPages, setSelectedPages] = useState<Set<number>>(new Set());
   const [useNativePdf, setUseNativePdf] = useState(true);
 
-  // PDF upload preview
   const uploadPdfPreviewMutation = useMutation({
-    mutationFn: (file: File) => sessionsApi.uploadPreview(file, llmProvider, true),
+    mutationFn: (f: File) => sessionsApi.uploadPreview(f, llmProvider, true),
     onSuccess: (response) => {
       const previewData = response.data as PDFPreviewResponse;
       setPdfPreview(previewData);
@@ -30,9 +32,8 @@ export default function UploadPage() {
     },
   });
 
-  // Markdown upload preview
   const uploadMarkdownPreviewMutation = useMutation({
-    mutationFn: (file: File) => sessionsApi.uploadMarkdownPreview(file, 'anthropic'),
+    mutationFn: (f: File) => sessionsApi.uploadMarkdownPreview(f, 'anthropic'),
     onSuccess: (response) => {
       const previewData = response.data as MarkdownPreviewResponse;
       setMarkdownPreview(previewData);
@@ -41,23 +42,25 @@ export default function UploadPage() {
   });
 
   const startGenerationMutation = useMutation({
-    mutationFn: ({ sessionId, pageIndices, useNativePdf }: { sessionId: number; pageIndices: number[] | null; useNativePdf: boolean }) =>
-      sessionsApi.startGeneration(sessionId, pageIndices, useNativePdf),
+    mutationFn: ({ sessionId, pageIndices, useNativePdf: native }: {
+      sessionId: number;
+      pageIndices: number[] | null;
+      useNativePdf: boolean;
+    }) => sessionsApi.startGeneration(sessionId, pageIndices, native),
     onSuccess: (response) => {
       navigate(`/review/${response.data.id}`);
     },
   });
 
-  // Legacy upload for quick generation
   const uploadMutation = useMutation({
-    mutationFn: (file: File) => sessionsApi.upload(file, llmProvider),
+    mutationFn: (f: File) => sessionsApi.upload(f, llmProvider),
     onSuccess: (response) => {
       navigate(`/review/${response.data.id}`);
     },
   });
 
-  const detectFileType = (file: File): FileType => {
-    const extension = file.name.toLowerCase().split('.').pop();
+  const detectFileType = (f: File): FileType => {
+    const extension = f.name.toLowerCase().split('.').pop();
     if (extension === 'zip') return 'markdown';
     return 'pdf';
   };
@@ -71,7 +74,6 @@ export default function UploadPage() {
       if (type === 'pdf' && droppedFile.type !== 'application/pdf') return;
       setFile(droppedFile);
       setFileType(type);
-      // Force anthropic for markdown
       if (type === 'markdown') {
         setLlmProvider('anthropic');
       }
@@ -94,7 +96,6 @@ export default function UploadPage() {
       const type = detectFileType(selectedFile);
       setFile(selectedFile);
       setFileType(type);
-      // Force anthropic for markdown
       if (type === 'markdown') {
         setLlmProvider('anthropic');
       }
@@ -164,171 +165,50 @@ export default function UploadPage() {
     setSelectedPages(new Set());
   };
 
-  // Markdown preview step
   if (step === 'preview' && markdownPreview) {
     return (
-      <div className="upload-page">
-        <div className="preview-header">
-          <button className="btn btn-secondary" onClick={handleBack}>
-            &larr; Back
-          </button>
-          <h2>Markdown Preview</h2>
-        </div>
-
-        <div className="pdf-info">
-          <p><strong>File:</strong> {markdownPreview.filename}</p>
-          {markdownPreview.title && <p><strong>Title:</strong> {markdownPreview.title}</p>}
-          <p><strong>Images:</strong> {markdownPreview.image_count}</p>
-        </div>
-
-        <div className="markdown-preview-content">
-          <h3>Content Preview:</h3>
-          <pre className="content-preview">{markdownPreview.content_preview}</pre>
-        </div>
-
-        {markdownPreview.images.length > 0 && (
-          <div className="image-list">
-            <h3>Images ({markdownPreview.images.length}):</h3>
-            <ul>
-              {markdownPreview.images.slice(0, 10).map((img, idx) => (
-                <li key={idx}>{img}</li>
-              ))}
-              {markdownPreview.images.length > 10 && (
-                <li>... and {markdownPreview.images.length - 10} more</li>
-              )}
-            </ul>
-          </div>
-        )}
-
-        <div className="generation-options">
-          <p className="info-text">
-            Markdown with images requires Claude (Anthropic) for multimodal processing.
-          </p>
-        </div>
-
-        <div className="upload-actions">
-          <button
-            className="btn btn-primary btn-large"
-            onClick={handleStartGeneration}
-            disabled={startGenerationMutation.isPending}
-          >
-            {startGenerationMutation.isPending
-              ? 'Starting...'
-              : `Generate Cards from Markdown`}
-          </button>
-        </div>
-
-        {startGenerationMutation.isError && (
-          <div className="error-message">
-            Error starting generation: {String(startGenerationMutation.error)}
-          </div>
-        )}
-      </div>
+      <MarkdownPreviewStep
+        markdownPreview={markdownPreview}
+        isStarting={startGenerationMutation.isPending}
+        isError={startGenerationMutation.isError}
+        errorMessage={startGenerationMutation.error}
+        onBack={handleBack}
+        onStartGeneration={handleStartGeneration}
+      />
     );
   }
 
-  // PDF preview step
   if (step === 'preview' && pdfPreview) {
     return (
-      <div className="upload-page">
-        <div className="preview-header">
-          <button className="btn btn-secondary" onClick={handleBack}>
-            &larr; Back
-          </button>
-          <h2>Select Pages</h2>
-        </div>
-
-        <div className="pdf-info">
-          <p><strong>File:</strong> {pdfPreview.filename}</p>
-          <p><strong>Pages:</strong> {pdfPreview.page_count}</p>
-          <p><strong>Size:</strong> {(pdfPreview.file_size / 1024 / 1024).toFixed(2)} MB</p>
-          {pdfPreview.title && <p><strong>Title:</strong> {pdfPreview.title}</p>}
-          {pdfPreview.author && <p><strong>Author:</strong> {pdfPreview.author}</p>}
-        </div>
-
-        <div className="page-selection-controls">
-          <button className="btn btn-small" onClick={selectAllPages}>
-            Select All
-          </button>
-          <button className="btn btn-small" onClick={deselectAllPages}>
-            Deselect All
-          </button>
-          <span className="selected-count">
-            {selectedPages.size} of {pdfPreview.page_count} pages selected
-          </span>
-        </div>
-
-        <div className="page-grid">
-          {pdfPreview.thumbnails.map((thumb: PDFPageThumbnail) => (
-            <div
-              key={thumb.page_index}
-              className={`page-thumbnail ${selectedPages.has(thumb.page_index) ? 'selected' : ''}`}
-              onClick={() => togglePage(thumb.page_index)}
-            >
-              {thumb.thumbnail ? (
-                <img src={thumb.thumbnail} alt={`Page ${thumb.page_index + 1}`} />
-              ) : (
-                <div className="thumbnail-placeholder">
-                  Page {thumb.page_index + 1}
-                </div>
-              )}
-              <div className="page-number">Page {thumb.page_index + 1}</div>
-              <div className="page-checkbox">
-                {selectedPages.has(thumb.page_index) ? '✓' : ''}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="generation-options">
-          <label className="option-label">
-            <span>LLM Provider:</span>
-            <select
-              value={llmProvider}
-              onChange={(e) => setLlmProvider(e.target.value)}
-              className="select-input"
-            >
-              <option value="anthropic">Anthropic (Claude) - Native PDF</option>
-              <option value="openai">OpenAI (GPT-4) - Text Extraction</option>
-            </select>
-          </label>
-
-          {llmProvider === 'anthropic' && (
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={useNativePdf}
-                onChange={(e) => setUseNativePdf(e.target.checked)}
-              />
-              <span>Use Claude's native PDF support (recommended)</span>
-            </label>
-          )}
-        </div>
-
-        <div className="upload-actions">
-          <button
-            className="btn btn-primary btn-large"
-            onClick={handleStartGeneration}
-            disabled={selectedPages.size === 0 || startGenerationMutation.isPending}
-          >
-            {startGenerationMutation.isPending
-              ? 'Starting...'
-              : `Generate Cards from ${selectedPages.size} Pages`}
-          </button>
-        </div>
-
-        {startGenerationMutation.isError && (
-          <div className="error-message">
-            Error starting generation: {String(startGenerationMutation.error)}
-          </div>
-        )}
-      </div>
+      <PdfPreviewStep
+        pdfPreview={pdfPreview}
+        selectedPages={selectedPages}
+        llmProvider={llmProvider}
+        useNativePdf={useNativePdf}
+        isStarting={startGenerationMutation.isPending}
+        isError={startGenerationMutation.isError}
+        errorMessage={startGenerationMutation.error}
+        onBack={handleBack}
+        onTogglePage={togglePage}
+        onSelectAll={selectAllPages}
+        onDeselectAll={deselectAllPages}
+        onProviderChange={setLlmProvider}
+        onUseNativePdfChange={setUseNativePdf}
+        onStartGeneration={handleStartGeneration}
+      />
     );
   }
 
-  const isLoading = uploadPdfPreviewMutation.isPending || uploadMarkdownPreviewMutation.isPending;
-  const hasError = uploadPdfPreviewMutation.isError || uploadMarkdownPreviewMutation.isError || uploadMutation.isError;
-  const errorMessage = uploadPdfPreviewMutation.error || uploadMarkdownPreviewMutation.error || uploadMutation.error;
+  const isLoading =
+    uploadPdfPreviewMutation.isPending || uploadMarkdownPreviewMutation.isPending;
+  const hasError =
+    uploadPdfPreviewMutation.isError ||
+    uploadMarkdownPreviewMutation.isError ||
+    uploadMutation.isError;
+  const errorMessage =
+    uploadPdfPreviewMutation.error ||
+    uploadMarkdownPreviewMutation.error ||
+    uploadMutation.error;
 
   return (
     <div className="upload-page">
@@ -348,9 +228,7 @@ export default function UploadPage() {
           <div className="file-info">
             <span className="file-icon">{fileType === 'markdown' ? '📝' : '📄'}</span>
             <span className="file-name">{file.name}</span>
-            <span className="file-size">
-              ({(file.size / 1024 / 1024).toFixed(2)} MB)
-            </span>
+            <span className="file-size">({(file.size / 1024 / 1024).toFixed(2)} MB)</span>
             <span className="file-type-badge">
               {fileType === 'markdown' ? 'Markdown ZIP' : 'PDF'}
             </span>
@@ -368,9 +246,7 @@ export default function UploadPage() {
           <>
             <span className="upload-icon">📁</span>
             <p>Drag and drop a PDF or ZIP file here, or click to select</p>
-            <p className="upload-hint">
-              PDF for documents, ZIP for markdown with images
-            </p>
+            <p className="upload-hint">PDF for documents, ZIP for markdown with images</p>
             <input
               type="file"
               accept=".pdf,.zip"
@@ -422,9 +298,7 @@ export default function UploadPage() {
       </div>
 
       {hasError && (
-        <div className="error-message">
-          Error uploading file: {String(errorMessage)}
-        </div>
+        <ErrorBanner message={`Error uploading file: ${String(errorMessage)}`} variant="error" />
       )}
     </div>
   );

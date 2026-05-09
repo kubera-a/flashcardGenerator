@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import axios, { type CreateAxiosDefaults } from 'axios';
-import { sessionsApi, cardsApi } from '../client';
+import { sessionsApi, cardsApi, imagesApi } from '../client';
 
 // `vi.mock` factories run before any module-level code, so we use
 // `vi.hoisted` to construct the shared mock instance early enough that
@@ -139,5 +139,20 @@ describe('cardsApi', () => {
     await cardsApi.getForSession(11, 'pending');
 
     expect(mockInstance.get).toHaveBeenCalledWith('/cards/session/11?status=pending');
+  });
+});
+
+describe('imagesApi (M7 encoding fix)', () => {
+  // Cycle 1 Finding #14 (deferred from M6, fixed in M7) — `getImageUrl` and
+  // `getOriginalImageUrl` must both encode the filename so reserved characters
+  // (spaces, slashes, plus signs) survive the round trip to the backend.
+  it('getImageUrl percent-encodes filenames containing spaces', () => {
+    const url = imagesApi.getImageUrl(7, 'my photo.png');
+    expect(url).toMatch(/\/images\/7\/my%20photo\.png$/);
+  });
+
+  it('getOriginalImageUrl percent-encodes filenames containing spaces', () => {
+    const url = imagesApi.getOriginalImageUrl(7, 'my photo.png');
+    expect(url).toMatch(/\/images\/7\/original\/my%20photo\.png$/);
   });
 });

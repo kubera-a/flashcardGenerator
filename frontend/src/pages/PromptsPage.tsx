@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { promptsApi } from '../api/client';
 import type { CurrentPrompts, PromptSuggestion, PromptVersion } from '../types';
+import { ErrorBanner, type BannerVariant } from '../components/ErrorBanner';
 
 function PromptViewer({ prompt, title }: { prompt: PromptVersion | null; title: string }) {
   if (!prompt) {
@@ -122,6 +124,7 @@ function SuggestionCard({
 
 export default function PromptsPage() {
   const queryClient = useQueryClient();
+  const [flash, setFlash] = useState<{ text: string; variant: BannerVariant } | null>(null);
 
   const { data: currentPrompts, isLoading: promptsLoading } = useQuery({
     queryKey: ['prompts', 'current'],
@@ -151,8 +154,9 @@ export default function PromptsPage() {
     mutationFn: (id: number) => promptsApi.approveSuggestion(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['prompts'] });
-      alert('Prompt updated successfully!');
+      setFlash({ text: 'Prompt updated successfully.', variant: 'success' });
     },
+    onError: () => setFlash({ text: 'Failed to apply prompt suggestion.', variant: 'error' }),
   });
 
   const rejectMutation = useMutation({
@@ -160,6 +164,7 @@ export default function PromptsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['prompts', 'suggestions'] });
     },
+    onError: () => setFlash({ text: 'Failed to reject suggestion.', variant: 'error' }),
   });
 
   if (promptsLoading) {
@@ -168,6 +173,13 @@ export default function PromptsPage() {
 
   return (
     <div className="prompts-page">
+      {flash && (
+        <ErrorBanner
+          message={flash.text}
+          variant={flash.variant}
+          onDismiss={() => setFlash(null)}
+        />
+      )}
       <h2>Prompt Management</h2>
       <p className="page-description">
         View and manage the prompts used for flashcard generation. When you finalize a session,
