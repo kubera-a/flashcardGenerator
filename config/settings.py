@@ -54,18 +54,64 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 DEFAULT_LLM_PROVIDER = os.getenv("DEFAULT_LLM_PROVIDER", "openai")
 
 # LLM parameters
+#
+# This is the single source of truth for default model names per provider.
+# `LLMInterface.__init__` does `self.config = LLM_CONFIG.get(self.provider, {})`
+# and then spreads `{**self.config, **kwargs}` into `params`, so the model
+# named here flows into every API call unless the caller passes `model=...`
+# explicitly. There must be no `params.get("model", "<some-literal>")`
+# fallbacks in `modules/llm_interface.py` — the only place a model name
+# may appear as a literal is here.
+#
+# `temperature` and `max_tokens` follow the same rule: declared once here.
+#
+# Both model names are env-overridable so a deployment can pin a specific
+# model version without code changes.
 LLM_CONFIG = {
     "openai": {
-        "model": "gpt-4",
+        "model": os.getenv("OPENAI_MODEL", "gpt-4"),
         "temperature": 0,
         "max_tokens": 1000,
     },
     "anthropic": {
-        "model": "claude-sonnet-4-5",
+        "model": os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
         "temperature": 0,
         "max_tokens": 32768,
     },
 }
+
+# Backend / HTTP configuration
+#
+# CORS_ALLOWED_ORIGINS is consumed by `backend/main.py` for the FastAPI
+# `CORSMiddleware`. The default covers local Vite (5173) and Docker
+# frontend (3000) on both `localhost` and `127.0.0.1`. Override in
+# staging/production by setting `CORS_ALLOWED_ORIGINS` to a
+# comma-separated list of origins. Whitespace around each entry is
+# stripped; empty entries are skipped (so trailing commas are tolerated).
+_DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173,"
+    "http://127.0.0.1:5173,"
+    "http://localhost:3000,"
+    "http://127.0.0.1:3000"
+)
+CORS_ALLOWED_ORIGINS: list[str] = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
+    if origin.strip()
+]
+
+# LLM HTTP timeouts (seconds), passed to `httpx.Timeout(...)` in
+# `modules/llm_interface.py`. The request timeout (10 minutes) bounds the
+# end-to-end LLM round trip — large PDFs with reasoning models can take
+# minutes to return. The connect timeout (5 seconds) bounds only the TCP
+# handshake, so a dead network surfaces fast instead of hanging for the
+# full request budget.
+LLM_REQUEST_TIMEOUT_SECONDS: float = float(
+    os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "600.0")
+)
+LLM_CONNECT_TIMEOUT_SECONDS: float = float(
+    os.getenv("LLM_CONNECT_TIMEOUT_SECONDS", "5.0")
+)
 
 # Anki configuration
 ANKI_CONFIG = {
@@ -76,9 +122,7 @@ ANKI_CONFIG = {
 
 # AnkiConnect configuration
 # In Docker, use host.docker.internal to reach the host machine where Anki runs
-ANKI_CONNECT_URL = os.getenv(
-    "ANKI_CONNECT_URL", "http://host.docker.internal:8765"
-)
+ANKI_CONNECT_URL = os.getenv("ANKI_CONNECT_URL", "http://host.docker.internal:8765")
 
 # Processing options (for text extraction fallback)
 CHUNK_SIZE = 12000  # characters (~12,000 tokens)
@@ -89,7 +133,8 @@ CHUNK_SIZE = 12000  # characters (~12,000 tokens)
 def sanitize_filename(name: str) -> str:
     """Sanitize a string for use in filenames and Anki media references."""
     import re
-    return re.sub(r'[^\w\-.]', '_', name.replace(" ", "_").lower())
+
+    return re.sub(r"[^\w\-.]", "_", name.replace(" ", "_").lower())
 
 
 LOGGING_CONFIG = {
