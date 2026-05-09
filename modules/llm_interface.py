@@ -7,6 +7,7 @@ Provides a unified interface for communicating with different LLM providers.
 import base64
 import json
 import logging
+import re
 from pathlib import Path
 
 import anthropic
@@ -62,6 +63,84 @@ _RETRY_LLM = retry(
     before_sleep=before_sleep_log(logger, logging.WARNING),
     reraise=True,
 )
+
+
+# Matches a fenced JSON code block: ```json ... ``` or ``` ... ```
+# DOTALL lets `.` cross newlines; non-greedy `.*?` matches the smallest
+# block. Used by `_extract_json_from_response` after the bare-load attempt.
+_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL)
+
+
+def _extract_json_from_response(response: str) -> dict:
+    """
+    Parse a dict from an LLM response that may be wrapped in markdown fences.
+
+    Replaces three near-identical blocks that previously lived inline in
+    ``generate_structured_output``, ``generate_structured_from_pdf``, and
+    ``generate_structured_from_markdown``. Those blocks did:
+
+        if response.startswith("```json"):
+            response = response.split("```json")[1]
+        if response.endswith("```"):
+            response = response.rsplit("```", 1)[0]
+
+    which silently truncates output if the response contains more than one
+    literal ``` ``` ``json`` marker — a real failure mode for prompt-evolution
+    flows where the LLM is asked to suggest improved prompts containing
+    fenced examples. See learning-docs/03-llm-interface-duplication-bug.md
+    for the full bug-walkthrough.
+
+    Strategy (try in order, first success wins):
+
+      1. **Bare load** — if the response is already valid JSON, just parse it.
+         Cheap, common when the model obeys the "no surrounding text" prompt.
+      2. **Fence match** — if the response wraps the JSON in markdown fences,
+         extract the first fenced block. Uses a non-greedy regex so multiple
+         fences don't merge.
+      3. **Outermost-brace fallback** — if neither of the above worked, find
+         the first ``{`` and the last ``}`` and try parsing what's between.
+         Catches the case where the model emits prose before the JSON.
+
+    Raises ``json.JSONDecodeError`` if no JSON can be extracted, with the
+    original response as the source string for a useful traceback.
+
+    Args:
+        response: The raw string returned by the LLM.
+
+    Returns:
+        The parsed dict.
+
+    Raises:
+        json.JSONDecodeError: If the response contains no parseable JSON.
+    """
+    response = response.strip()
+
+    # 1. Try the simple case first — cheap, common.
+    try:
+        return json.loads(response)
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Strip markdown fences. Non-greedy match handles multiple ``` blocks
+    #    by taking only the first one — fixing the previous code's silent
+    #    truncation bug on multi-fence input.
+    fence_match = _FENCE_RE.search(response)
+    if fence_match:
+        try:
+            return json.loads(fence_match.group(1))
+        except json.JSONDecodeError:
+            pass  # fall through to outermost-brace search
+
+    # 3. Outermost-brace fallback — handles "Here's the JSON: { ... }".
+    start = response.find("{")
+    end = response.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(response[start : end + 1])
+        except json.JSONDecodeError:
+            pass  # fall through to the final raise
+
+    raise json.JSONDecodeError("No JSON found in response", response, 0)
 
 
 class LLMInterface:
@@ -211,16 +290,7 @@ class LLMInterface:
                 response = self.generate_completion(
                     enhanced_prompt, enhanced_system_prompt, **kwargs
                 )
-
-                # Extract JSON from response (in case there's surrounding text)
-                response = response.strip()
-                if response.startswith("```json"):
-                    response = response.split("```json")[1]
-                if response.endswith("```"):
-                    response = response.rsplit("```", 1)[0]
-
-                # Parse the JSON response
-                return json.loads(response)
+                return _extract_json_from_response(response)
 
             except json.JSONDecodeError as e:
                 logger.warning(
@@ -437,15 +507,7 @@ class LLMInterface:
                     images=images,
                     **kwargs,
                 )
-
-                # Extract JSON from response
-                response = response.strip()
-                if response.startswith("```json"):
-                    response = response.split("```json")[1]
-                if response.endswith("```"):
-                    response = response.rsplit("```", 1)[0]
-
-                return json.loads(response)
+                return _extract_json_from_response(response)
 
             except json.JSONDecodeError as e:
                 logger.warning(
@@ -601,15 +663,7 @@ class LLMInterface:
                 response = self._call_anthropic_with_images(
                     full_prompt, encoded_images, enhanced_system, **kwargs
                 )
-
-                # Parse JSON response
-                response = response.strip()
-                if response.startswith("```json"):
-                    response = response.split("```json")[1]
-                if response.endswith("```"):
-                    response = response.rsplit("```", 1)[0]
-
-                return json.loads(response)
+                return _extract_json_from_response(response)
 
             except json.JSONDecodeError as e:
                 logger.warning(
