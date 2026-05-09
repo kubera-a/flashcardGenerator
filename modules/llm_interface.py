@@ -7,12 +7,19 @@ Provides a unified interface for communicating with different LLM providers.
 import base64
 import json
 import logging
-import time
 from pathlib import Path
 
+import anthropic
 import httpx
 import openai
 from anthropic import Anthropic
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 from config.settings import (
     ANTHROPIC_API_KEY,
@@ -22,6 +29,39 @@ from config.settings import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Shared retry policy for all LLM provider calls.
+#
+# Replaces the previous pattern of `except Exception` + `if "rate limit" in
+# str(e).lower()` + recursive self-call (see learning-docs/03-llm-interface-
+# duplication-bug.md for why that pattern was a P1 reliability bug, not just
+# code smell).
+#
+# Catches typed SDK exceptions — the SDKs' public, stable contract — rather
+# than substring-matching English error messages that drift between SDK
+# versions. Bounds attempts and total wall time so a sustained 429 incident
+# can no longer wedge a worker thread for 80+ minutes.
+#
+# Wait sequence (with jitter): ~1s, ~2s, ~4s, ~8s, then raise. Total max
+# wall time on full failure: ~30s. Compare to the previous code's
+# unbounded recursion.
+_RETRY_LLM = retry(
+    retry=retry_if_exception_type(
+        (
+            anthropic.RateLimitError,
+            anthropic.APIConnectionError,
+            anthropic.InternalServerError,
+            openai.RateLimitError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+        )
+    ),
+    wait=wait_exponential_jitter(initial=1, max=60),
+    stop=stop_after_attempt(5),
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+)
 
 
 class LLMInterface:
@@ -51,10 +91,15 @@ class LLMInterface:
 
         logger.info(f"Initialized LLM interface with provider: {self.provider}")
 
+    @_RETRY_LLM
     def _call_openai(self, prompt: str, system_prompt: str, **kwargs) -> str:
         """
         Call the OpenAI API with the given prompts.
 
+        Retries on transient failures (rate limits, connection errors, 5xxs)
+        via the module-level ``_RETRY_LLM`` decorator. Permanent errors
+        (auth, bad-request, etc.) propagate immediately.
+
         Args:
             prompt: The user prompt
             system_prompt: The system prompt
@@ -64,30 +109,26 @@ class LLMInterface:
             The LLM response as a string
         """
         params = {**self.config, **kwargs}
+        response = self.client.chat.completions.create(
+            model=params.get("model", "gpt-4"),
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=params.get("temperature", 0.3),
+            max_tokens=params.get("max_tokens", 1000),
+        )
+        return response.choices[0].message.content
 
-        try:
-            response = self.client.chat.completions.create(
-                model=params.get("model", "gpt-4"),
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=params.get("temperature", 0.3),
-                max_tokens=params.get("max_tokens", 1000),
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            logger.error(f"Error calling OpenAI API: {e}")
-            if "rate limit" in str(e).lower():
-                logger.info("Rate limit hit, backing off and retrying...")
-                time.sleep(5)
-                return self._call_openai(prompt, system_prompt, **kwargs)
-            raise
-
+    @_RETRY_LLM
     def _call_anthropic(self, prompt: str, system_prompt: str, **kwargs) -> str:
         """
         Call the Anthropic API with the given prompts.
 
+        Retries on transient failures (rate limits, connection errors, 5xxs)
+        via the module-level ``_RETRY_LLM`` decorator. Permanent errors
+        (auth, bad-request, etc.) propagate immediately.
+
         Args:
             prompt: The user prompt
             system_prompt: The system prompt
@@ -97,24 +138,15 @@ class LLMInterface:
             The LLM response as a string
         """
         params = {**self.config, **kwargs}
-
-        try:
-            response = self.client.messages.create(
-                model=params.get("model", "claude-3-opus-20240229"),
-                system=system_prompt,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=params.get("temperature", 0.3),
-                max_tokens=params.get("max_tokens", 1000),
-                timeout=httpx.Timeout(600.0, connect=5.0),
-            )
-            return response.content[0].text
-        except Exception as e:
-            logger.error(f"Error calling Anthropic API: {e}")
-            if "rate limit" in str(e).lower():
-                logger.info("Rate limit hit, backing off and retrying...")
-                time.sleep(5)
-                return self._call_anthropic(prompt, system_prompt, **kwargs)
-            raise
+        response = self.client.messages.create(
+            model=params.get("model", "claude-3-opus-20240229"),
+            system=system_prompt,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=params.get("temperature", 0.3),
+            max_tokens=params.get("max_tokens", 1000),
+            timeout=httpx.Timeout(600.0, connect=5.0),
+        )
+        return response.content[0].text
 
     def generate_completion(
         self, prompt: str, system_prompt: str = "You are a helpful assistant.", **kwargs
@@ -227,6 +259,7 @@ class LLMInterface:
         with open(pdf_path, "rb") as f:
             return base64.standard_b64encode(f.read()).decode("utf-8")
 
+    @_RETRY_LLM
     def _call_anthropic_with_pdf(
         self,
         pdf_data: str,
@@ -237,6 +270,10 @@ class LLMInterface:
     ) -> str:
         """
         Call the Anthropic API with a PDF document and optional images.
+
+        Retries on transient failures (rate limits, connection errors, 5xxs)
+        via the module-level ``_RETRY_LLM`` decorator. Permanent errors
+        (auth, bad-request, etc.) propagate immediately.
 
         Args:
             pdf_data: Base64-encoded PDF data
@@ -280,25 +317,15 @@ class LLMInterface:
             }
         )
 
-        try:
-            response = self.client.messages.create(
-                model=params.get("model", "claude-sonnet-4-5-20250514"),
-                system=system_prompt,
-                messages=[{"role": "user", "content": content}],
-                temperature=params.get("temperature", 0.3),
-                max_tokens=params.get("max_tokens", 4096),
-                timeout=httpx.Timeout(600.0, connect=5.0),
-            )
-            return response.content[0].text
-        except Exception as e:
-            logger.error(f"Error calling Anthropic API with PDF: {e}")
-            if "rate limit" in str(e).lower():
-                logger.info("Rate limit hit, backing off and retrying...")
-                time.sleep(5)
-                return self._call_anthropic_with_pdf(
-                    pdf_data, prompt, system_prompt, images=images, **kwargs
-                )
-            raise
+        response = self.client.messages.create(
+            model=params.get("model", "claude-sonnet-4-5-20250514"),
+            system=system_prompt,
+            messages=[{"role": "user", "content": content}],
+            temperature=params.get("temperature", 0.3),
+            max_tokens=params.get("max_tokens", 4096),
+            timeout=httpx.Timeout(600.0, connect=5.0),
+        )
+        return response.content[0].text
 
     def generate_from_pdf(
         self,
@@ -458,6 +485,7 @@ class LLMInterface:
 
         return data, media_type
 
+    @_RETRY_LLM
     def _call_anthropic_with_images(
         self,
         text_content: str,
@@ -467,6 +495,10 @@ class LLMInterface:
     ) -> str:
         """
         Call Anthropic API with text and multiple images.
+
+        Retries on transient failures (rate limits, connection errors, 5xxs)
+        via the module-level ``_RETRY_LLM`` decorator. Permanent errors
+        (auth, bad-request, etc.) propagate immediately.
 
         Args:
             text_content: The text prompt
@@ -499,25 +531,15 @@ class LLMInterface:
             }
         )
 
-        try:
-            response = self.client.messages.create(
-                model=params.get("model", "claude-sonnet-4-5-20250514"),
-                system=system_prompt,
-                messages=[{"role": "user", "content": content}],
-                temperature=params.get("temperature", 0.3),
-                max_tokens=params.get("max_tokens", 4096),
-                timeout=httpx.Timeout(600.0, connect=5.0),
-            )
-            return response.content[0].text
-        except Exception as e:
-            logger.error(f"Error calling Anthropic API with images: {e}")
-            if "rate limit" in str(e).lower():
-                logger.info("Rate limit hit, backing off and retrying...")
-                time.sleep(5)
-                return self._call_anthropic_with_images(
-                    text_content, images, system_prompt, **kwargs
-                )
-            raise
+        response = self.client.messages.create(
+            model=params.get("model", "claude-sonnet-4-5-20250514"),
+            system=system_prompt,
+            messages=[{"role": "user", "content": content}],
+            temperature=params.get("temperature", 0.3),
+            max_tokens=params.get("max_tokens", 4096),
+            timeout=httpx.Timeout(600.0, connect=5.0),
+        )
+        return response.content[0].text
 
     def generate_structured_from_markdown(
         self,
