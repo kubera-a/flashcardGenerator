@@ -10,12 +10,10 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./src/setupTests.ts'],
     css: false,
-    // Per-test isolation defaults (Finding #4, #10):
-    //   clearMocks    → call history wiped between tests (drop per-describe boilerplate).
+    // Per-test isolation defaults (Cycle 1 Findings #4, #10):
     //   restoreMocks  → spies created via vi.spyOn are restored to originals.
-    //   mockReset     → reset implementations to vi.fn() defaults; combined with clearMocks
-    //                   this is the strongest "clean slate" stance.
-    clearMocks: true,
+    //   mockReset     → reset implementations AND clear call history between tests.
+    //                   Implies `clearMocks` (vitest docs), so we don't set both.
     restoreMocks: true,
     mockReset: true,
     // Use forks for jsdom + React 19 isolation (Finding #11). Threads share the

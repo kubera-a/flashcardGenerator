@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen } from '@testing-library/react';
-import { renderWithProviders, renderWithProvidersAndUser } from '../../test/render-with-providers';
+import {
+  renderWithProviders,
+  renderWithProvidersAndUser,
+  mockAxiosResponse,
+} from '../../test/render-with-providers';
 import HomePage from '../HomePage';
 
 // Mock at the API-client boundary so the component's data fetching exercises
@@ -45,13 +49,14 @@ afterEach(() => {
 
 describe('HomePage', () => {
   it('shows the loading state on initial mount and resolves to the empty state', async () => {
-    // Finding #1 — manually resolvable promise. We assert the loading branch
-    // BEFORE resolving, then resolve in-test so no promise leaks past test end.
-    let resolveList: (value: { data: never[] }) => void = () => {};
-    const listPromise = new Promise<{ data: never[] }>((resolve) => {
+    // Cycle 1 Finding #1 — manually resolvable promise. We assert the loading
+    // branch BEFORE resolving, then resolve in-test so no promise leaks past
+    // test end.
+    let resolveList: (value: ReturnType<typeof mockAxiosResponse<never[]>>) => void = () => {};
+    const listPromise = new Promise<ReturnType<typeof mockAxiosResponse<never[]>>>((resolve) => {
       resolveList = resolve;
     });
-    vi.mocked(sessionsApi.list).mockReturnValueOnce(listPromise as unknown as ReturnType<typeof sessionsApi.list>);
+    vi.mocked(sessionsApi.list).mockReturnValueOnce(listPromise);
 
     const { queryClient } = renderWithProviders(<HomePage />);
     lastQueryClient = queryClient;
@@ -59,13 +64,14 @@ describe('HomePage', () => {
     // Loading branch: synchronous render, before queryFn resolves.
     expect(screen.getByText(/loading sessions/i)).toBeInTheDocument();
 
-    // Now resolve and let react-query flush.
-    resolveList({ data: [] });
+    // Resolve and let react-query flush. `findByText` polls until the element
+    // appears — its retry loop is what flushes the microtask queue.
+    resolveList(mockAxiosResponse([]));
     expect(await screen.findByText(/no sessions yet/i)).toBeInTheDocument();
   });
 
   it('renders the page header and empty state when no sessions exist', async () => {
-    vi.mocked(sessionsApi.list).mockResolvedValueOnce({ data: [] } as unknown as Awaited<ReturnType<typeof sessionsApi.list>>);
+    vi.mocked(sessionsApi.list).mockResolvedValueOnce(mockAxiosResponse([]));
 
     const { queryClient } = renderWithProviders(<HomePage />);
     lastQueryClient = queryClient;
@@ -83,8 +89,8 @@ describe('HomePage', () => {
   });
 
   it('navigates to /upload when the header upload button is clicked', async () => {
-    // Finding #2 — assert the click-handler actually navigates.
-    vi.mocked(sessionsApi.list).mockResolvedValueOnce({ data: [] } as unknown as Awaited<ReturnType<typeof sessionsApi.list>>);
+    // Cycle 1 Finding #2 — assert the click-handler actually navigates.
+    vi.mocked(sessionsApi.list).mockResolvedValueOnce(mockAxiosResponse([]));
 
     const { user, queryClient } = renderWithProvidersAndUser(<HomePage />);
     lastQueryClient = queryClient;

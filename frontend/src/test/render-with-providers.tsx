@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 // NOTE: data routers (loaders/actions) need createMemoryRouter — swap if needed in M7.
 import { MemoryRouter } from 'react-router-dom';
 import userEvent from '@testing-library/user-event';
+import type { AxiosResponse } from 'axios';
 
 interface ProviderOptions {
   /** Initial route for MemoryRouter. Defaults to '/'. */
@@ -23,9 +24,11 @@ interface ProviderOptions {
  * tests. Construct one per render — sharing a client across tests pollutes
  * the cache.
  *
- * `refetchInterval: false` and `refetchOnWindowFocus: false` neutralize background
- * refetch behaviour that would otherwise re-call mocked queryFns after a test
- * completes (Finding #1 — HomePage uses `refetchInterval: 5000` in production).
+ * The `refetch*: false` defaults exist to keep the test environment quiet, but
+ * note: TanStack Query takes the most specific value, so a component-level
+ * setting (e.g., HomePage's `refetchInterval: 5000`) overrides these defaults
+ * (Cycle 2 Finding #7). The real safety net against in-flight queries leaking
+ * across tests is `queryClient.clear()` in `afterEach`.
  */
 export function createTestQueryClient(): QueryClient {
   return new QueryClient({
@@ -36,10 +39,30 @@ export function createTestQueryClient(): QueryClient {
         refetchInterval: false,
         refetchOnWindowFocus: false,
         refetchOnReconnect: false,
+        refetchOnMount: false, // Cycle 2 Finding #10 — match the other refetch defaults.
       },
       mutations: { retry: false },
     },
   });
+}
+
+/**
+ * Minimal `AxiosResponse` stub for mocking — tests usually only care about
+ * `data`, but `vi.mocked(api).mockResolvedValueOnce(...)` requires the full
+ * shape. Use this instead of `as unknown as Awaited<ReturnType<...>>` casts
+ * (Cycle 2 Finding #3).
+ *
+ * Usage:
+ *   vi.mocked(sessionsApi.list).mockResolvedValueOnce(mockAxiosResponse([]));
+ */
+export function mockAxiosResponse<T>(data: T): AxiosResponse<T> {
+  return {
+    data,
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config: {} as AxiosResponse<T>['config'],
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import axios, { type AxiosRequestConfig } from 'axios';
+import axios, { type CreateAxiosDefaults } from 'axios';
 import { sessionsApi, cardsApi } from '../client';
 
 // `vi.mock` factories run before any module-level code, so we use
@@ -33,19 +33,27 @@ vi.mock('axios', async () => {
 // (set globally in vitest.config) clears mock state before every test, so by
 // the time any `it` runs the recorded call would be gone — beforeAll runs
 // once, before any per-test reset.
-let createCallArgs: AxiosRequestConfig | undefined;
+//
+// Use `CreateAxiosDefaults` (not `AxiosRequestConfig`) — `axios.create` accepts
+// the per-method `HeadersDefaults` shape, which `AxiosRequestConfig` does not.
+let createCallArgs: CreateAxiosDefaults | undefined;
+let createCallCount = 0;
 beforeAll(() => {
   const calls = vi.mocked(axios.create).mock.calls;
+  createCallCount = calls.length;
   createCallArgs = calls[0]?.[0];
 });
 
-// NOTE: Per-describe `mockReset` boilerplate removed (Finding #4) — vitest.config
-// now sets `mockReset: true` and `clearMocks: true` globally.
+// NOTE: Per-describe `mockReset` boilerplate removed (Cycle 1 Finding #4) —
+// vitest.config now sets `mockReset: true` globally.
 
 describe('axios.create configuration', () => {
-  // Finding #3 — close the loop on the `vi.hoisted` setup by asserting the
-  // module-load behaviour we worked so hard to mock.
-  it('creates an axios instance with the API base URL and JSON default header', () => {
+  // Cycle 1 Finding #3 — close the loop on the `vi.hoisted` setup by asserting
+  // the module-load behaviour we worked so hard to mock.
+  it('creates exactly one axios instance with the API base URL and JSON default header', () => {
+    // Cycle 2 Finding #8 — pin the call count so a regression that
+    // re-instantiates axios (e.g., for a separate auth client) is caught.
+    expect(createCallCount).toBe(1);
     expect(createCallArgs).toBeDefined();
     expect(createCallArgs).toEqual(
       expect.objectContaining({

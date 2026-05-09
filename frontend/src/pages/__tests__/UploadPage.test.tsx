@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
-import { renderWithProviders, renderWithProvidersAndUser } from '../../test/render-with-providers';
+import {
+  renderWithProviders,
+  renderWithProvidersAndUser,
+  mockAxiosResponse,
+} from '../../test/render-with-providers';
 import UploadPage from '../UploadPage';
 
 // Mock the API client at the module boundary; UploadPage uses several
@@ -70,11 +74,9 @@ describe('UploadPage', () => {
   });
 
   it('navigates to /review/:id after a successful Quick Generate upload', async () => {
-    // Finding #2 — exercise the click → mutation → navigate wiring that's
-    // currently unverified.
-    vi.mocked(sessionsApi.upload).mockResolvedValueOnce({
-      data: { id: 42 },
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.upload>>);
+    // Cycle 1 Finding #2 — exercise the click → mutation → navigate wiring
+    // that's currently unverified.
+    vi.mocked(sessionsApi.upload).mockResolvedValueOnce(mockAxiosResponse({ id: 42 }));
 
     const { user, queryClient } = renderWithProvidersAndUser(<UploadPage />);
     lastQueryClient = queryClient;
@@ -92,8 +94,42 @@ describe('UploadPage', () => {
     expect(sessionsApi.upload).toHaveBeenCalledTimes(1);
   });
 
+  it('shows the page-selection preview after Upload & Preview succeeds', async () => {
+    // Cycle 2 Finding #2 — the dominant production path is uploadPreview
+    // (page selection), not the legacy Quick Generate. This test asserts the
+    // preview screen renders with the expected page count.
+    vi.mocked(sessionsApi.uploadPreview).mockResolvedValueOnce(
+      mockAxiosResponse({
+        session_id: 7,
+        filename: 'sample.pdf',
+        page_count: 3,
+        file_size: 1024,
+        title: null,
+        author: null,
+        thumbnails: [
+          { page_index: 0, thumbnail: '' },
+          { page_index: 1, thumbnail: '' },
+          { page_index: 2, thumbnail: '' },
+        ],
+      }),
+    );
+
+    const { user, queryClient } = renderWithProvidersAndUser(<UploadPage />);
+    lastQueryClient = queryClient;
+
+    const fileInput = screen.getByLabelText(/upload pdf or zip file/i) as HTMLInputElement;
+    const file = new File(['dummy pdf contents'], 'sample.pdf', { type: 'application/pdf' });
+    await user.upload(fileInput, file);
+
+    await user.click(screen.getByRole('button', { name: /upload & preview/i }));
+
+    expect(await screen.findByRole('heading', { name: /select pages/i })).toBeInTheDocument();
+    expect(screen.getByText(/3 of 3 pages selected/i)).toBeInTheDocument();
+    expect(sessionsApi.uploadPreview).toHaveBeenCalledTimes(1);
+  });
+
   it('shows an error message when sessionsApi.upload rejects', async () => {
-    // Finding #9 — error-render branch was uncovered.
+    // Cycle 1 Finding #9 — error-render branch was uncovered.
     vi.mocked(sessionsApi.upload).mockRejectedValueOnce(new Error('upload failed'));
 
     const { user, queryClient } = renderWithProvidersAndUser(<UploadPage />);
