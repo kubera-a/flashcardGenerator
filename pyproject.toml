@@ -60,12 +60,25 @@ omit = [
     # Type-checking / SQLAlchemy declarative scaffolding doesn't execute
     # interesting branches and inflates the denominator.
     "*/__init__.py",
-    # Background-task entry points never get exercised in tests because
-    # they require a running event loop with a real DB. Excluding from
-    # coverage so the % reflects what the suite actually covers.
+    # Out of M5 scope; tracked as residual gap in REVIEW-m5-tests.md §13.
+    # session_service.py is the 867-line orchestrator (own milestone);
+    # the images / prompts API routers are scope-creep for this round.
     "backend/services/session_service.py",
     "backend/api/v1/images.py",
     "backend/api/v1/prompts.py",
+    # Modules that this milestone explicitly does not test:
+    #   - anki_connect / anki_integration: external HTTP + filesystem-heavy,
+    #     deserves its own dedicated test file.
+    #   - card_generation: convenience FlashCard wrappers (some coverage
+    #     already lives in tests/test_modules.py).
+    #   - markdown_processor / pdf_image_extractor: bring in pdf2image +
+    #     image-encoding code paths better tested with real fixtures
+    #     (M6/M7 territory).
+    "modules/anki_connect.py",
+    "modules/anki_integration.py",
+    "modules/card_generation.py",
+    "modules/markdown_processor.py",
+    "modules/pdf_image_extractor.py",
 ]
 
 [tool.coverage.report]

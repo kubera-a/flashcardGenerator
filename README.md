@@ -181,6 +181,46 @@ uv run python -m cli check-api --llm anthropic
 - `--max-cards`: Set the maximum number of cards to generate
 - `--verbose`, `-v`: Enable verbose output
 
+### Running tests
+
+The backend test suite covers `LLMInterface` (with all SDK calls mocked),
+the `card_service` / `pdf_service` / `prompt_service` /
+`prompt_evolution_service` business logic, and the `sessions` / `cards` /
+`export` API routers. No real network calls are made — tests run offline
+in well under a second.
+
+```bash
+# Quick suite: just pass/fail and timings
+uv run pytest -q
+
+# With coverage summary (lines and missing line numbers)
+uv run pytest --cov=modules --cov=backend --cov-report=term-missing
+
+# Single file or single test
+uv run pytest tests/test_llm_interface.py
+uv run pytest tests/api/test_sessions.py::test_get_session_returns_404_for_missing
+```
+
+For environments without UV, the venv interpreter works directly:
+
+```bash
+.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest --cov=modules --cov=backend --cov-report=term-missing
+```
+
+Test configuration lives in `pyproject.toml` under `[tool.pytest.ini_options]`
+(test paths, asyncio mode, warning filters) and `[tool.coverage.run]` /
+`[tool.coverage.report]` (source roots, `omit` list, missing-line output).
+
+The shared fixtures (in-memory SQLite per test, FastAPI `TestClient` with
+`get_db` dependency overrides, `MagicMock`-based Anthropic / OpenAI client
+fixtures, autouse `time.sleep` short-circuit) live in `tests/conftest.py`.
+See `learning-docs/06-pytest-fixtures-sdk-mocking.md` for the design notes.
+
+`session_service` and the `images` / `prompts` API routers are intentionally
+not covered yet; see `REVIEW-m5-tests.md` (when present) for the residual
+gap and follow-up plan.
+
 ## Configuration
 
 The project uses a modular configuration system:
