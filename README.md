@@ -230,6 +230,32 @@ rename, finalize, delete; CSV export, list, download) is healthy.
 not covered yet; see `REVIEW-m5-tests.md` (when present) for the residual
 gap and follow-up plan.
 
+#### Frontend tests
+
+The frontend test suite uses [vitest](https://vitest.dev/) with React
+Testing Library and jsdom. It currently covers the API client (request
+shapes for `sessionsApi` / `cardsApi`) and smoke-renders for `HomePage`
+and `UploadPage`. All `axios` calls are mocked at the module boundary —
+no real network traffic.
+
+```bash
+# Watch mode (re-runs on save)
+npm --prefix frontend test
+
+# Single run, exits non-zero on failure (use this in CI)
+npm --prefix frontend run test:run
+
+# Coverage report (text + html)
+npm --prefix frontend run test:coverage
+```
+
+Test wrappers live in `frontend/src/test/render-with-providers.tsx` —
+import `renderWithProviders` from there to render any component that
+needs the `QueryClientProvider` or a `MemoryRouter` (every page does).
+Each render builds a fresh `QueryClient` with retries disabled so failed
+mocks fail fast. See `learning-docs/07-vitest-react-testing-library.md`
+for the design notes and worked examples.
+
 ## Configuration
 
 The project uses a modular configuration system:
