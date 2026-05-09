@@ -85,25 +85,36 @@ def recover_stuck_sessions():
         db.close()
 ```
 
-### Step 3: configure once at startup
+### Step 3: configure once at startup — module-load, not lifespan
 
 ```python
-# backend/main.py — post M4
+# backend/main.py — what M4 actually shipped (commit 7e6bcd9)
 import logging.config
-from contextlib import asynccontextmanager
 
 from config.settings import LOGGING_CONFIG
 
+# Configure logging at module load — BEFORE any imports below or any
+# logger.* call during app construction or route registration. If you
+# wait for the lifespan context manager, the messages emitted while
+# routers are being imported / mounted go to whatever uvicorn's default
+# handler is — never to logs/app.log.
+logging.config.dictConfig(LOGGING_CONFIG)
+
+logger = logging.getLogger(__name__)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logging.config.dictConfig(LOGGING_CONFIG)  # <-- the missing wire-up
+    logger.info("Startup begin")
     init_db()
     seed_initial_prompts()
     recover_stuck_sessions()
+    logger.info("Startup complete")
     yield
 ```
 
-`config/settings.py:95-122` already has a sensible config — it sends INFO+ to stdout and DEBUG+ to `logs/app.log`. M4 just needs to actually load it.
+`config/settings.py:95-122` already has a sensible config — it sends INFO+ to stdout and DEBUG+ to `logs/app.log`. M4 wired it in at module-load time, deliberately above the lifespan handler.
+
+> **Why module-load, not lifespan?** Anything that emits a log record between module import and the first request — `init_db` running at startup, third-party loggers warming up, route decorators logging — happens *before* the lifespan body executes. If `dictConfig` is in the lifespan body, those records bypass `LOGGING_CONFIG`. Module-load placement guarantees every record from this process goes through the configured handlers. The trade-off: you're doing config work as a side-effect of `import backend.main`. For test code that imports the module without starting the server, that side-effect is fine (logging is idempotent and silent until used) — verified during M4 by running `python -c "import backend.main"` and seeing the file handler activate.
 
 ### The current `LOGGING_CONFIG`:
 
@@ -245,13 +256,22 @@ Pattern: one line per state-change moment ("started", "succeeded", "failed"), wi
 
 ## Putting it together: full M4 logging refactor
 
-Step 1: wire `LOGGING_CONFIG` in `backend/main.py` lifespan.
+Step 1: wire `LOGGING_CONFIG` in `backend/main.py` at **module load**, not in the lifespan body. Reasoning above (Step 3 of "The recommended pattern").
 
 ```python
+# backend/main.py
+import logging.config
+
+from config.settings import LOGGING_CONFIG
+
+# Module-load, before any other imports that may emit log records.
+logging.config.dictConfig(LOGGING_CONFIG)
+
+logger = logging.getLogger(__name__)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logging.config.dictConfig(LOGGING_CONFIG)
-    logger.info("Starting flashcardGenerator backend")
+    logger.info("Startup begin")
     init_db()
     seed_initial_prompts()
     recover_stuck_sessions()
