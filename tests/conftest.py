@@ -1,0 +1,222 @@
+"""
+Shared pytest fixtures for the flashcardGenerator backend test suite.
+
+What lives here vs. in individual test files:
+
+  - Anything multiple test files need: DB session, FastAPI client, LLM mocks.
+  - Cross-cutting concerns: `no_real_sleep` (autouse, kills `time.sleep`),
+    `set_test_api_keys` (autouse, prevents `LLMInterface.__init__` from raising
+    `ValueError("API key required")` when constructed in tests).
+  - Helpers for building real-but-minimal PDFs (`tmp_pdf`).
+
+What does *not* live here:
+
+  - Domain-specific factories (e.g. "build a session with 3 approved cards").
+    Those go in the test file that needs them — easier to read with the test.
+
+Patching philosophy: we patch SDK clients *where they're used* in our code,
+not where they're defined upstream. `modules/llm_interface.py` does
+`from anthropic import Anthropic`, so by the time tests run, the name
+`modules.llm_interface.Anthropic` is its own binding. Patching
+`anthropic.Anthropic` would not redirect `modules.llm_interface`'s usage.
+See learning-docs/06-pytest-fixtures-sdk-mocking.md ("patch where the name
+is used") for the full rationale.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+# ---------- Database fixtures ----------
+
+
+@pytest.fixture(scope="function")
+def db_engine():
+    """In-memory SQLite engine, fresh per test.
+
+    `Base.metadata.create_all` builds the full schema; `engine.dispose()`
+    on teardown drops it. We import the model module here (not at top of
+    file) so test collection doesn't fail if the import chain pulls in
+    something heavy.
+    """
+    from backend.db.models import Base
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="function")
+def db_session(db_engine) -> Generator[Session, None, None]:
+    """SQLAlchemy session bound to the per-test in-memory engine."""
+    SessionLocal = sessionmaker(  # noqa: N806 — mirrors backend.db.database name
+        autocommit=False, autoflush=False, bind=db_engine
+    )
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+# ---------- FastAPI test client ----------
+
+
+@pytest.fixture(scope="function")
+def client(db_session) -> Generator[TestClient, None, None]:
+    """FastAPI TestClient with `get_db` overridden to yield the per-test session.
+
+    The app is imported lazily so module-collection remains fast even for
+    pure-DB or pure-LLM tests that don't need a TestClient.
+
+    `dependency_overrides.clear()` on teardown is non-optional: leaving the
+    override in place leaks the test's DB into subsequent tests, producing
+    impossible-to-debug cross-test pollution.
+    """
+    from backend.db.database import get_db
+    from backend.main import app
+
+    def _get_db_override():
+        try:
+            yield db_session
+        finally:
+            pass  # cleanup happens in db_session's teardown
+
+    app.dependency_overrides[get_db] = _get_db_override
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+# ---------- Test environment defaults ----------
+
+
+@pytest.fixture(autouse=True)
+def set_test_api_keys(monkeypatch):
+    """Provide non-empty fake API keys so `LLMInterface.__init__` doesn't raise.
+
+    The class checks `if not OPENAI_API_KEY: raise ValueError(...)` — without
+    this fixture, every test that constructs an `LLMInterface` would need to
+    set the env var manually. `setattr` on the already-imported `config.settings`
+    module is the right hook: `LLMInterface` reads the *attribute*, not the
+    env var, at construction time.
+    """
+    monkeypatch.setattr("config.settings.OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setattr("config.settings.ANTHROPIC_API_KEY", "test-anthropic-key")
+    # And patch the names already imported into modules.llm_interface's
+    # namespace, since that's where the construction-time check reads them.
+    monkeypatch.setattr("modules.llm_interface.OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setattr("modules.llm_interface.ANTHROPIC_API_KEY", "test-anthropic-key")
+
+
+@pytest.fixture(autouse=True)
+def no_real_sleep(monkeypatch):
+    """Globally short-circuit `time.sleep` so retry-path tests don't actually wait.
+
+    Tenacity's `wait_exponential_jitter` waits up to ~1+2+4+8 = ~15 seconds on
+    a 5-attempt failure path. Multiply by every test that exercises the retry
+    policy and CI runtimes balloon. `lambda *_: None` ignores any args (the
+    function may be called positionally or with keyword args from inside
+    tenacity's internals).
+    """
+    monkeypatch.setattr("time.sleep", lambda *_, **__: None)
+
+
+# ---------- LLM SDK mocks ----------
+
+
+@pytest.fixture
+def mock_anthropic_client(monkeypatch):
+    """Replace `modules.llm_interface.Anthropic` with a MagicMock factory.
+
+    The returned mock is the *client instance*, not the class — useful because
+    most assertions are about `client.messages.create.call_count` etc. The mock
+    is shaped to satisfy `response.content[0].text` (Anthropic's response form);
+    individual tests can override `messages.create.return_value` or
+    `messages.create.side_effect` to simulate specific responses or errors.
+    """
+    fake_client = MagicMock()
+    fake_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text='{"cards": [{"front": "Q?", "back": "A."}]}')]
+    )
+    monkeypatch.setattr(
+        "modules.llm_interface.Anthropic", lambda **_kwargs: fake_client
+    )
+    return fake_client
+
+
+@pytest.fixture
+def mock_openai_client(monkeypatch):
+    """Replace `modules.llm_interface.openai.OpenAI` with a MagicMock factory.
+
+    Shaped to satisfy `response.choices[0].message.content` (OpenAI's response
+    form). The patch target uses dotted-attribute form because `llm_interface`
+    does `import openai` (not `from openai import OpenAI`), so the consumer
+    binding lives at `modules.llm_interface.openai.OpenAI`.
+    """
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.return_value = MagicMock(
+        choices=[
+            MagicMock(
+                message=MagicMock(content='{"cards": [{"front": "Q?", "back": "A."}]}')
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        "modules.llm_interface.openai.OpenAI", lambda **_kwargs: fake_client
+    )
+    return fake_client
+
+
+# ---------- Sample data fixtures ----------
+
+
+@pytest.fixture
+def tmp_pdf(tmp_path):
+    """Build a real, minimal PDF on disk and return its path.
+
+    `pypdf.PdfWriter().write(...)` of an empty writer produces a PDF that
+    `PyPDF2.PdfReader` can parse but reports 0 pages — useless for tests that
+    iterate pages. So we add one blank Letter-size page. Real bytes, real PDF
+    structure, no network, no fixtures-folder file to keep in sync.
+    """
+    from pypdf import PageObject, PdfWriter
+
+    writer = PdfWriter()
+    writer.add_page(PageObject.create_blank_page(width=612, height=792))
+    pdf_path = tmp_path / "sample.pdf"
+    with pdf_path.open("wb") as f:
+        writer.write(f)
+    return pdf_path
+
+
+@pytest.fixture
+def seed_active_prompt(db_session):
+    """Insert a row into `prompt_versions` so services depending on an active
+    generation prompt have something to find.
+
+    Returns the inserted PromptVersion so tests can reference its id.
+    """
+    from backend.db.models import PromptType, PromptVersion
+
+    pv = PromptVersion(
+        prompt_type=PromptType.GENERATION.value,
+        system_prompt="You are a test prompt.",
+        user_prompt_template="Generate cards for: {content}",
+        version=1,
+        is_active=True,
+    )
+    db_session.add(pv)
+    db_session.commit()
+    db_session.refresh(pv)
+    return pv
