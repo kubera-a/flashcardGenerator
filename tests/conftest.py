@@ -214,6 +214,33 @@ def tmp_pdf(tmp_path):
 
 
 @pytest.fixture
+def patch_session_local(db_session, monkeypatch):
+    """Make `SessionLocal()` calls inside service modules return our test session.
+
+    Several services (`prompt_service.seed_initial_prompts`,
+    `prompt_evolution_service.analyze_session_and_generate_suggestion`)
+    construct their own DB session via `SessionLocal()` because they're
+    designed for use in FastAPI background tasks where there's no
+    request-bound `Depends(get_db)`. To test them we have to redirect that
+    construction at the module level.
+
+    This fixture also disables `db_session.close()` so the function's
+    `finally: db.close()` doesn't tear down our test session before the
+    test's assertions run. Without that, `db_session.query(...)` after
+    the call would raise `InvalidRequestError` on a closed connection.
+
+    Pass the dotted module path of the service whose `SessionLocal`
+    binding to redirect, e.g. `patch_session_local("backend.services.prompt_service")`.
+    """
+
+    def _patch(module_path: str):
+        monkeypatch.setattr(f"{module_path}.SessionLocal", lambda: db_session)
+        db_session.close = lambda: None  # type: ignore[method-assign]
+
+    return _patch
+
+
+@pytest.fixture
 def seed_active_prompt(db_session):
     """Insert a row into `prompt_versions` so services depending on an active
     generation prompt have something to find.

@@ -100,74 +100,55 @@ def test_analyze_rejection_patterns_aggregates_by_type(db_session, seed_active_p
 # ---------- analyze_session_and_generate_suggestion ----------
 
 
-def test_analyze_session_returns_none_when_session_missing(db_session, monkeypatch):
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.SessionLocal",
-        lambda: db_session,
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
+_PES_MODULE = "backend.services.prompt_evolution_service"
+
+
+def test_analyze_session_returns_none_when_session_missing(
+    db_session, patch_session_local
+):
+    patch_session_local(_PES_MODULE)
     assert pes.analyze_session_and_generate_suggestion(session_id=9999) is None
 
 
 def test_analyze_session_returns_none_when_no_cards(
-    db_session, monkeypatch, seed_active_prompt
+    db_session, patch_session_local, seed_active_prompt
 ):
     s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.SessionLocal",
-        lambda: db_session,
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
+    patch_session_local(_PES_MODULE)
     assert pes.analyze_session_and_generate_suggestion(session_id=s.id) is None
 
 
 def test_analyze_session_returns_none_when_only_approved_cards(
-    db_session, monkeypatch, seed_active_prompt
+    db_session, patch_session_local, monkeypatch, seed_active_prompt
 ):
     """If there are no rejections or edits, there's nothing to learn from —
     the service short-circuits without calling the LLM."""
     s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
     _make_card(db_session, s.id, status=CardStatus.APPROVED.value)
 
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.SessionLocal",
-        lambda: db_session,
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
-
+    patch_session_local(_PES_MODULE)
     fake_llm = MagicMock()
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.LLMInterface",
-        lambda **_: fake_llm,
-    )
+    monkeypatch.setattr(f"{_PES_MODULE}.LLMInterface", lambda **_: fake_llm)
 
     assert pes.analyze_session_and_generate_suggestion(session_id=s.id) is None
     fake_llm.generate_structured_output.assert_not_called()
 
 
 def test_analyze_session_creates_suggestion_record_on_happy_path(
-    db_session, monkeypatch, seed_active_prompt
+    db_session, patch_session_local, monkeypatch, seed_active_prompt
 ):
     s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
     rejected = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id, "unclear", "too vague")
 
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.SessionLocal",
-        lambda: db_session,
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
-
+    patch_session_local(_PES_MODULE)
     fake_llm = MagicMock()
     fake_llm.generate_structured_output.return_value = {
         "suggested_system_prompt": "improved system",
         "suggested_user_prompt_template": "improved user",
         "reasoning": "users want more specific Qs",
     }
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.LLMInterface",
-        lambda **_: fake_llm,
-    )
+    monkeypatch.setattr(f"{_PES_MODULE}.LLMInterface", lambda **_: fake_llm)
 
     suggestion = pes.analyze_session_and_generate_suggestion(session_id=s.id)
     assert suggestion is not None
@@ -182,24 +163,16 @@ def test_analyze_session_creates_suggestion_record_on_happy_path(
 
 
 def test_analyze_session_returns_none_when_llm_fails(
-    db_session, monkeypatch, seed_active_prompt
+    db_session, patch_session_local, monkeypatch, seed_active_prompt
 ):
     s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
     rejected = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id)
 
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.SessionLocal",
-        lambda: db_session,
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
-
+    patch_session_local(_PES_MODULE)
     fake_llm = MagicMock()
     fake_llm.generate_structured_output.side_effect = RuntimeError("LLM down")
-    monkeypatch.setattr(
-        "backend.services.prompt_evolution_service.LLMInterface",
-        lambda **_: fake_llm,
-    )
+    monkeypatch.setattr(f"{_PES_MODULE}.LLMInterface", lambda **_: fake_llm)
 
     assert pes.analyze_session_and_generate_suggestion(session_id=s.id) is None
     assert db_session.query(PromptSuggestion).count() == 0

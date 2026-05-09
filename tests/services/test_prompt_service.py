@@ -16,16 +16,9 @@ from backend.services import prompt_service
 # ---------- seed_initial_prompts ----------
 
 
-def test_seed_initial_prompts_inserts_two_active_rows(db_session, monkeypatch):
+def test_seed_initial_prompts_inserts_two_active_rows(db_session, patch_session_local):
     """First-time seed: one generation prompt, one validation prompt, both active."""
-    # Replace the module's SessionLocal so the function uses our test session.
-    monkeypatch.setattr(
-        "backend.services.prompt_service.SessionLocal", lambda: db_session
-    )
-    # The function calls db.close() in its finally block — we don't want
-    # SQLAlchemy to actually close our test fixture's session, so wrap the
-    # session in a thin shim that ignores close().
-    db_session.close = lambda: None  # type: ignore[method-assign]
+    patch_session_local("backend.services.prompt_service")
 
     prompt_service.seed_initial_prompts()
 
@@ -38,13 +31,10 @@ def test_seed_initial_prompts_inserts_two_active_rows(db_session, monkeypatch):
 
 
 def test_seed_initial_prompts_is_idempotent(
-    db_session, monkeypatch, seed_active_prompt
+    db_session, patch_session_local, seed_active_prompt
 ):
     """Running seed when prompts already exist is a no-op (no second insert)."""
-    monkeypatch.setattr(
-        "backend.services.prompt_service.SessionLocal", lambda: db_session
-    )
-    db_session.close = lambda: None  # type: ignore[method-assign]
+    patch_session_local("backend.services.prompt_service")
 
     before = db_session.query(PromptVersion).count()
     prompt_service.seed_initial_prompts()
