@@ -68,6 +68,19 @@ _RETRY_LLM = retry(
 )
 
 
+# Shared httpx timeout configuration for all Anthropic SDK calls.
+#
+# Both timeouts come from `config/settings.py`. The request timeout
+# bounds the full LLM round-trip; the connect timeout bounds only the
+# TCP handshake so a dead network surfaces fast. Defining this once at
+# module scope avoids three near-identical `httpx.Timeout(...)`
+# constructions per call site and keeps the call-site `messages.create`
+# blocks visually scannable.
+_LLM_TIMEOUT = httpx.Timeout(
+    LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
+)
+
+
 # Matches a fenced JSON code block: ```json ... ``` or ``` ... ```
 # DOTALL lets `.` cross newlines; non-greedy `.*?` matches the smallest
 # block. Used by `_extract_json_from_response` after the bare-load attempt.
@@ -226,9 +239,7 @@ class LLMInterface:
             messages=[{"role": "user", "content": prompt}],
             temperature=params["temperature"],
             max_tokens=params["max_tokens"],
-            timeout=httpx.Timeout(
-                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
-            ),
+            timeout=_LLM_TIMEOUT,
         )
         return response.content[0].text
 
@@ -396,9 +407,7 @@ class LLMInterface:
             messages=[{"role": "user", "content": content}],
             temperature=params["temperature"],
             max_tokens=params["max_tokens"],
-            timeout=httpx.Timeout(
-                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
-            ),
+            timeout=_LLM_TIMEOUT,
         )
         return response.content[0].text
 
@@ -599,9 +608,7 @@ class LLMInterface:
             messages=[{"role": "user", "content": content}],
             temperature=params["temperature"],
             max_tokens=params["max_tokens"],
-            timeout=httpx.Timeout(
-                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
-            ),
+            timeout=_LLM_TIMEOUT,
         )
         return response.content[0].text
 
