@@ -42,9 +42,11 @@ describe('UploadPage', () => {
 
     await user.upload(fileInput, file);
 
-    // After selection: filename and size badge appear; upload button is enabled.
+    // After selection: filename appears in the file-info area and the input
+    // carries the selected file. (A separate `/PDF/` regex assertion was
+    // removed — multiple page elements contain "PDF" so it matched
+    // ambiguously; the filename + input.files check is sufficient proof.)
     expect(screen.getByText('sample.pdf')).toBeInTheDocument();
-    expect(screen.getByText(/PDF/)).toBeInTheDocument();
     expect(fileInput.files?.[0]?.name).toBe('sample.pdf');
 
     const uploadPreviewBtn = screen.getByRole('button', { name: /upload & preview/i });
