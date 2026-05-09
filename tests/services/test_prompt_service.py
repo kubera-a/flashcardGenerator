@@ -30,16 +30,26 @@ def test_seed_initial_prompts_inserts_two_active_rows(db_session, patch_session_
     assert all(r.version == 1 for r in rows)
 
 
-def test_seed_initial_prompts_is_idempotent(
+def test_seed_initial_prompts_skips_when_any_prompt_exists(
     db_session, patch_session_local, seed_active_prompt
 ):
-    """Running seed when prompts already exist is a no-op (no second insert)."""
+    """Documents the actual short-circuit behaviour: `seed_initial_prompts`
+    checks `db.query(PromptVersion).first()` and returns if ANY row exists.
+    It does NOT verify both generation+validation prompts are present —
+    a single existing prompt is enough to skip the seed.
+
+    This is intentionally narrower than "true idempotency" (which would
+    fix-up missing prompts). If the contract evolves to "ensure both
+    types exist," this test should be replaced with one that seeds an
+    incomplete state and asserts the missing type gets added.
+    """
     patch_session_local("backend.services.prompt_service")
 
     before = db_session.query(PromptVersion).count()
+    assert before == 1  # just the seed_active_prompt fixture's row
     prompt_service.seed_initial_prompts()
     after = db_session.query(PromptVersion).count()
-    assert before == after  # no second insert
+    assert after == 1  # short-circuit: no second insert because >=1 row already exists
 
 
 # ---------- get_active_prompt / get_active_prompts ----------

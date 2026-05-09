@@ -28,34 +28,11 @@ from backend.db.models import (
 )
 from backend.services import prompt_evolution_service as pes
 
-# ---------- Local helpers ----------
-
-
-def _make_session(db, prompt_version_id=None):
-    s = DBSession(
-        filename="t.pdf",
-        file_path="/tmp/t.pdf",
-        llm_provider="anthropic",
-        prompt_version_id=prompt_version_id,
-    )
-    db.add(s)
-    db.commit()
-    db.refresh(s)
-    return s
-
-
-def _make_card(db, session_id, status, front="Q", back="A"):
-    c = Card(
-        session_id=session_id,
-        front=front,
-        back=back,
-        tags=[],
-        status=status,
-    )
-    db.add(c)
-    db.commit()
-    db.refresh(c)
-    return c
+# Helpers `_make_session` / `_make_card` were moved to `tests/conftest.py`
+# as `make_session` / `make_card` factory fixtures (Finding #5 in
+# CRITIQUE.md). The factories use `openai` and `tags=["t1"]` defaults;
+# tests in this file historically used `anthropic` and `tags=[]` but no
+# assertion depends on those values, so the migration is mechanical.
 
 
 def _add_rejection(db, card_id, rejection_type="unclear", reason="x"):
@@ -77,15 +54,15 @@ def test_analyze_rejection_patterns_empty_input(db_session):
     assert pes._analyze_rejection_patterns(db_session, []) == {}
 
 
-def test_analyze_rejection_patterns_aggregates_by_type(db_session, seed_active_prompt):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+def test_analyze_rejection_patterns_aggregates_by_type(db_session, seed_active_prompt, make_session, make_card):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
     rejected_cards = []
     for rt, reason in [
         ("unclear", "vague q"),
         ("unclear", "ambiguous"),
         ("incorrect", "wrong fact"),
     ]:
-        c = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
+        c = make_card(s.id, status=CardStatus.REJECTED.value)
         _add_rejection(db_session, c.id, rejection_type=rt, reason=reason)
         rejected_cards.append(c)
 
@@ -112,19 +89,19 @@ def test_analyze_session_returns_none_when_session_missing(
 
 def test_analyze_session_returns_none_when_no_cards(
     db_session, patch_session_local, seed_active_prompt
-):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+, make_session):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
     patch_session_local(_PES_MODULE)
     assert pes.analyze_session_and_generate_suggestion(session_id=s.id) is None
 
 
 def test_analyze_session_returns_none_when_only_approved_cards(
     db_session, patch_session_local, monkeypatch, seed_active_prompt
-):
+, make_session, make_card):
     """If there are no rejections or edits, there's nothing to learn from —
     the service short-circuits without calling the LLM."""
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
-    _make_card(db_session, s.id, status=CardStatus.APPROVED.value)
+    s = make_session(prompt_version_id=seed_active_prompt.id)
+    make_card(s.id, status=CardStatus.APPROVED.value)
 
     patch_session_local(_PES_MODULE)
     fake_llm = MagicMock()
@@ -136,9 +113,9 @@ def test_analyze_session_returns_none_when_only_approved_cards(
 
 def test_analyze_session_creates_suggestion_record_on_happy_path(
     db_session, patch_session_local, monkeypatch, seed_active_prompt
-):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
-    rejected = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
+, make_session, make_card):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
+    rejected = make_card(s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id, "unclear", "too vague")
 
     patch_session_local(_PES_MODULE)
@@ -164,9 +141,9 @@ def test_analyze_session_creates_suggestion_record_on_happy_path(
 
 def test_analyze_session_returns_none_when_llm_fails(
     db_session, patch_session_local, monkeypatch, seed_active_prompt
-):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
-    rejected = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
+, make_session, make_card):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
+    rejected = make_card(s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id)
 
     patch_session_local(_PES_MODULE)
@@ -199,8 +176,8 @@ def _make_suggestion(db, prompt_version_id, session_id):
 
 def test_approve_suggestion_creates_new_active_version_and_deactivates_old(
     db_session, seed_active_prompt
-):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+, make_session):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
     sug = _make_suggestion(db_session, seed_active_prompt.id, s.id)
 
     new_version = pes.approve_suggestion(db_session, sug.id)
@@ -225,8 +202,8 @@ def test_approve_suggestion_raises_for_missing_id(db_session):
         pes.approve_suggestion(db_session, 9999)
 
 
-def test_reject_suggestion_marks_status(db_session, seed_active_prompt):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+def test_reject_suggestion_marks_status(db_session, seed_active_prompt, make_session):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
     sug = _make_suggestion(db_session, seed_active_prompt.id, s.id)
 
     result = pes.reject_suggestion(db_session, sug.id)
@@ -244,8 +221,8 @@ def test_reject_suggestion_raises_for_missing_id(db_session):
 
 def test_get_pending_suggestions_orders_by_created_at_desc(
     db_session, seed_active_prompt
-):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+, make_session):
+    s = make_session(prompt_version_id=seed_active_prompt.id)
     sug1 = _make_suggestion(db_session, seed_active_prompt.id, s.id)
     sug2 = _make_suggestion(db_session, seed_active_prompt.id, s.id)
     sug2.status = "approved"  # should be filtered out

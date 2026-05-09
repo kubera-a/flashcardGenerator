@@ -133,12 +133,20 @@ def get_pages_for_chapters(
     """
     Get all page indices for the selected chapters.
 
+    Out-of-range chapter indices are silently dropped — no exception is
+    raised. If you need to surface a 4xx for invalid indices, validate
+    upstream before calling this.
+
     Args:
         file_path: Path to the PDF file
         chapter_indices: List of chapter indices to include
 
     Returns:
-        List of 0-based page indices covering all selected chapters
+        List of 0-based page indices covering all selected chapters,
+        sorted and deduplicated.
+
+    Raises:
+        ValueError: If the PDF has no chapter information.
     """
     pdf_info = get_pdf_info(file_path)
     chapters = pdf_info.get("chapters", [])
@@ -233,6 +241,11 @@ def extract_pages(
     """
     Extract specific pages from a PDF file.
 
+    Out-of-range page indices are silently dropped — no IndexError is
+    raised. The returned PDF contains only the in-range pages from the
+    requested list. Validate indices upstream if you need to surface a
+    4xx to the user for invalid input.
+
     Args:
         file_path: Path to the source PDF file
         page_indices: List of 0-based page indices to extract
@@ -242,6 +255,9 @@ def extract_pages(
     Returns:
         Path to the output file if output_path is provided,
         otherwise the PDF content as bytes.
+
+    Raises:
+        FileNotFoundError: If `file_path` does not exist.
     """
     file_path = Path(file_path)
 

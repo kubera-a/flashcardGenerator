@@ -94,7 +94,9 @@ def client(db_session) -> Generator[TestClient, None, None]:
 
     `dependency_overrides.clear()` on teardown is non-optional: leaving the
     override in place leaks the test's DB into subsequent tests, producing
-    impossible-to-debug cross-test pollution.
+    impossible-to-debug cross-test pollution. We wrap the yield in
+    try/finally so the cleanup runs even if the test (or `TestClient`'s
+    context-exit) raises.
     """
     from backend.db.database import get_db
     from backend.main import app
@@ -106,9 +108,11 @@ def client(db_session) -> Generator[TestClient, None, None]:
             pass  # cleanup happens in db_session's teardown
 
     app.dependency_overrides[get_db] = _get_db_override
-    with TestClient(app) as c:
-        yield c
-    app.dependency_overrides.clear()
+    try:
+        with TestClient(app) as c:
+            yield c
+    finally:
+        app.dependency_overrides.clear()
 
 
 # ---------- Test environment defaults ----------
@@ -123,13 +127,28 @@ def set_test_api_keys(monkeypatch):
     set the env var manually. `setattr` on the already-imported `config.settings`
     module is the right hook: `LLMInterface` reads the *attribute*, not the
     env var, at construction time.
+
+    The double-patch (config.settings + modules.llm_interface) is required
+    because `llm_interface.py` does `from config.settings import OPENAI_API_KEY`
+    at module load, copying the name into its own namespace. Patching only
+    one location leaves the other binding stale. The post-patch assertions
+    below act as a tripwire: if a future refactor changes which name
+    `LLMInterface.__init__` reads, the assertion fails loudly instead of
+    letting tests silently use the wrong key path.
     """
+    import config.settings
+    import modules.llm_interface as _llm_mod
+
     monkeypatch.setattr("config.settings.OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr("config.settings.ANTHROPIC_API_KEY", "test-anthropic-key")
-    # And patch the names already imported into modules.llm_interface's
-    # namespace, since that's where the construction-time check reads them.
     monkeypatch.setattr("modules.llm_interface.OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr("modules.llm_interface.ANTHROPIC_API_KEY", "test-anthropic-key")
+
+    # Tripwire: both name paths must observe the patched value.
+    assert config.settings.OPENAI_API_KEY == "test-openai-key"
+    assert config.settings.ANTHROPIC_API_KEY == "test-anthropic-key"
+    assert _llm_mod.OPENAI_API_KEY == "test-openai-key"
+    assert _llm_mod.ANTHROPIC_API_KEY == "test-anthropic-key"
 
 
 @pytest.fixture(autouse=True)
@@ -141,6 +160,20 @@ def no_real_sleep(monkeypatch):
     policy and CI runtimes balloon. `lambda *_: None` ignores any args (the
     function may be called positionally or with keyword args from inside
     tenacity's internals).
+
+    NOTE on autouse reach (CRITIQUE.md Finding #6): this fixture is
+    intentionally autouse to keep all retry-path tests fast without
+    requiring per-test opt-in. The trade-off is that any future test that
+    genuinely needs to assert on real `time.sleep` behaviour (debouncing,
+    polling, rate-limiter sleeps outside the LLM path) needs to opt out
+    explicitly. To opt out, override `time.sleep` back to the real
+    function inside the test:
+
+        import time as _time
+        monkeypatch.setattr("time.sleep", _time.__class__.__dict__["sleep"])
+
+    Or restructure the autouse-vs-opt-in choice when that need arises.
+    The shim is preserved as autouse pending a use case for opt-in.
     """
     monkeypatch.setattr("time.sleep", lambda *_, **__: None)
 
@@ -260,3 +293,70 @@ def seed_active_prompt(db_session):
     db_session.commit()
     db_session.refresh(pv)
     return pv
+
+
+# ---------- Factory fixtures for DB rows ----------
+#
+# These promote the `_make_session` / `_make_card` helpers that previously
+# lived in five separate test files (each with subtly different defaults).
+# Centralising them here means a schema change to `Session` or `Card`
+# touches one place, not five — and ensures the test suite uses one
+# consistent set of defaults across files.
+#
+# Tests pass keyword overrides to customise specific fields:
+#
+#   s = make_session(filename="alpha.pdf", llm_provider="anthropic")
+#   c = make_card(s.id, status=CardStatus.APPROVED.value)
+
+
+@pytest.fixture
+def make_session(db_session):
+    """Factory: insert a `Session` row with overridable defaults.
+
+    Defaults match the most common test shape: an OpenAI session whose
+    file lives at `/tmp/test.pdf`. Tests override anything they care
+    about (filename, llm_provider, status, prompt_version_id, etc.).
+    """
+    from backend.db.models import Session as DBSession
+
+    def _make(**overrides):
+        defaults = {
+            "filename": "test.pdf",
+            "file_path": "/tmp/test.pdf",
+            "llm_provider": "openai",
+        }
+        defaults.update(overrides)
+        s = DBSession(**defaults)
+        db_session.add(s)
+        db_session.commit()
+        db_session.refresh(s)
+        return s
+
+    return _make
+
+
+@pytest.fixture
+def make_card(db_session):
+    """Factory: insert a `Card` row with overridable defaults.
+
+    Default status is PENDING (the natural state for a freshly-generated
+    card). Tests pass `session_id` (required) and any other overrides.
+    """
+    from backend.db.models import Card, CardStatus
+
+    def _make(session_id, **overrides):
+        defaults = {
+            "session_id": session_id,
+            "front": "Q",
+            "back": "A",
+            "tags": ["t1"],
+            "status": CardStatus.PENDING.value,
+        }
+        defaults.update(overrides)
+        c = Card(**defaults)
+        db_session.add(c)
+        db_session.commit()
+        db_session.refresh(c)
+        return c
+
+    return _make

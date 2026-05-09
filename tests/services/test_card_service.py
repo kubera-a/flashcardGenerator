@@ -13,47 +13,21 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from backend.db.models import Card, CardRejection, CardStatus
-from backend.db.models import Session as DBSession
+from backend.db.models import CardRejection, CardStatus
 from backend.db.schemas import CardEditRequest, CardRejectRequest, RejectionType
 from backend.services import card_service
 
-# ---------- Local helpers ----------
-
-
-def _make_session(db, llm_provider="openai") -> DBSession:
-    """Insert a minimal session row so cards have a valid foreign key."""
-    s = DBSession(
-        filename="test.pdf",
-        file_path="/tmp/test.pdf",
-        llm_provider=llm_provider,
-    )
-    db.add(s)
-    db.commit()
-    db.refresh(s)
-    return s
-
-
-def _make_card(db, session_id, front="Q", back="A", status=None) -> Card:
-    c = Card(
-        session_id=session_id,
-        front=front,
-        back=back,
-        tags=["t1"],
-        status=status or CardStatus.PENDING.value,
-    )
-    db.add(c)
-    db.commit()
-    db.refresh(c)
-    return c
+# Helpers `_make_session` / `_make_card` were moved to `tests/conftest.py`
+# as the `make_session` / `make_card` factory fixtures (Finding #5 in
+# CRITIQUE.md). Pass them as test args.
 
 
 # ---------- get_card / get_cards_for_session ----------
 
 
-def test_get_card_returns_card(db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_get_card_returns_card(db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
     found = card_service.get_card(db_session, c.id)
     assert found is not None
     assert found.id == c.id
@@ -63,11 +37,11 @@ def test_get_card_returns_none_for_missing(db_session):
     assert card_service.get_card(db_session, 9999) is None
 
 
-def test_get_cards_for_session_filters_by_status(db_session):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id, status=CardStatus.APPROVED.value)
-    _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
-    _make_card(db_session, s.id, status=CardStatus.PENDING.value)
+def test_get_cards_for_session_filters_by_status(db_session, make_session, make_card):
+    s = make_session()
+    make_card(s.id, status=CardStatus.APPROVED.value)
+    make_card(s.id, status=CardStatus.REJECTED.value)
+    make_card(s.id, status=CardStatus.PENDING.value)
 
     all_cards = card_service.get_cards_for_session(db_session, s.id)
     approved_only = card_service.get_cards_for_session(
@@ -81,9 +55,9 @@ def test_get_cards_for_session_filters_by_status(db_session):
 # ---------- approve_card ----------
 
 
-def test_approve_card_sets_status_and_reviewed_at(db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_approve_card_sets_status_and_reviewed_at(db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
     assert c.reviewed_at is None
 
     result = card_service.approve_card(db_session, c.id)
@@ -99,9 +73,9 @@ def test_approve_card_raises_for_missing_id(db_session):
 # ---------- reject_card ----------
 
 
-def test_reject_card_creates_rejection_record(db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_reject_card_creates_rejection_record(db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
     request = CardRejectRequest(
         reason="too vague", rejection_type=RejectionType.UNCLEAR
     )
@@ -125,9 +99,9 @@ def test_reject_card_raises_for_missing_id(db_session):
 # ---------- edit_card ----------
 
 
-def test_edit_card_preserves_original_on_first_edit(db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id, front="orig front", back="orig back")
+def test_edit_card_preserves_original_on_first_edit(db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id, front="orig front", back="orig back")
     request = CardEditRequest(front="new front", back="new back", tags=["a"])
 
     result = card_service.edit_card(db_session, c.id, request)
@@ -139,9 +113,9 @@ def test_edit_card_preserves_original_on_first_edit(db_session):
     assert result.status == CardStatus.EDITED.value
 
 
-def test_edit_card_does_not_overwrite_originals_on_second_edit(db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id, front="v1", back="v1")
+def test_edit_card_does_not_overwrite_originals_on_second_edit(db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id, front="v1", back="v1")
     card_service.edit_card(db_session, c.id, CardEditRequest(front="v2", back="v2"))
     card_service.edit_card(db_session, c.id, CardEditRequest(front="v3", back="v3"))
 
@@ -158,9 +132,9 @@ def test_edit_card_raises_for_missing_id(db_session):
 # ---------- auto_correct_card ----------
 
 
-def test_auto_correct_card_uses_llm_to_improve(db_session, monkeypatch):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id, front="vague Q", back="vague A")
+def test_auto_correct_card_uses_llm_to_improve(db_session, monkeypatch, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id, front="vague Q", back="vague A")
     # First reject the card so there's a rejection to base correction on.
     rejection = CardRejection(
         card_id=c.id,
@@ -191,9 +165,9 @@ def test_auto_correct_card_uses_llm_to_improve(db_session, monkeypatch):
     assert rejection.auto_corrected is True
 
 
-def test_auto_correct_raises_when_no_rejection_history(db_session, monkeypatch):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_auto_correct_raises_when_no_rejection_history(db_session, monkeypatch, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
     # No rejection record — auto_correct should refuse.
     fake_llm = MagicMock()
     monkeypatch.setattr(
@@ -208,11 +182,11 @@ def test_auto_correct_raises_for_missing_card(db_session):
         card_service.auto_correct_card(db_session, 9999)
 
 
-def test_auto_correct_wraps_llm_failure(db_session, monkeypatch):
+def test_auto_correct_wraps_llm_failure(db_session, monkeypatch, make_session, make_card):
     """If the LLM raises, the service translates it into a ValueError so the
     API layer can surface a clean 400."""
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
+    s = make_session()
+    c = make_card(s.id, status=CardStatus.REJECTED.value)
     db_session.add(
         CardRejection(
             card_id=c.id,
@@ -232,12 +206,53 @@ def test_auto_correct_wraps_llm_failure(db_session, monkeypatch):
         card_service.auto_correct_card(db_session, c.id)
 
 
+def test_auto_correct_wraps_db_commit_failure(db_session, monkeypatch, make_session, make_card):
+    """The service's `except Exception` block ALSO wraps post-LLM DB failures
+    (e.g., constraint violations on commit) into the same ValueError. This
+    test pins that contract: any failure inside the try-block surfaces as
+    a ValueError carrying a "Failed to auto-correct card" prefix.
+
+    If a future refactor narrows the except clause to LLM-only, this test
+    starts failing with the raw DB exception instead — that's the signal
+    to update both the service docstring and this test to reflect the new
+    contract (LLM-only wrap; DB errors propagate as 500-class).
+    """
+    s = make_session()
+    c = make_card(s.id, status=CardStatus.REJECTED.value)
+    db_session.add(
+        CardRejection(
+            card_id=c.id,
+            reason="x",
+            rejection_type=RejectionType.UNCLEAR.value,
+        )
+    )
+    db_session.commit()
+
+    fake_llm = MagicMock()
+    fake_llm.generate_structured_output.return_value = {
+        "front": "improved Q",
+        "back": "improved A",
+    }
+    monkeypatch.setattr(
+        "backend.services.card_service.LLMInterface", lambda **_: fake_llm
+    )
+
+    # Force the DB commit inside the try-block to fail.
+    def _broken_commit():
+        raise RuntimeError("DB constraint violation")
+
+    monkeypatch.setattr(db_session, "commit", _broken_commit)
+
+    with pytest.raises(ValueError, match="Failed to auto-correct"):
+        card_service.auto_correct_card(db_session, c.id)
+
+
 # ---------- batch operations ----------
 
 
-def test_batch_approve_processes_all_provided_ids(db_session):
-    s = _make_session(db_session)
-    ids = [_make_card(db_session, s.id).id for _ in range(3)]
+def test_batch_approve_processes_all_provided_ids(db_session, make_session, make_card):
+    s = make_session()
+    ids = [make_card(s.id).id for _ in range(3)]
 
     result = card_service.batch_approve_cards(db_session, ids)
     assert result["processed"] == 3
@@ -247,18 +262,18 @@ def test_batch_approve_processes_all_provided_ids(db_session):
     assert all(c.status == CardStatus.APPROVED.value for c in cards)
 
 
-def test_batch_approve_counts_failures_for_missing_ids(db_session):
-    s = _make_session(db_session)
-    ok = _make_card(db_session, s.id).id
+def test_batch_approve_counts_failures_for_missing_ids(db_session, make_session, make_card):
+    s = make_session()
+    ok = make_card(s.id).id
 
     result = card_service.batch_approve_cards(db_session, [ok, 9999, 8888])
     assert result["processed"] == 1
     assert result["failed"] == 2
 
 
-def test_batch_reject_creates_one_rejection_per_card(db_session):
-    s = _make_session(db_session)
-    ids = [_make_card(db_session, s.id).id for _ in range(2)]
+def test_batch_reject_creates_one_rejection_per_card(db_session, make_session, make_card):
+    s = make_session()
+    ids = [make_card(s.id).id for _ in range(2)]
 
     result = card_service.batch_reject_cards(
         db_session, ids, reason="bulk reject", rejection_type="duplicate"

@@ -110,6 +110,21 @@ def test_no_json_raises_json_decode_error():
         _extract_json_from_response(response)
 
 
+def test_outermost_brace_fallback_fails_on_multiple_brace_groups():
+    """Heuristic-limit lock-in: when prose contains brace-shaped fake JSON
+    plus real JSON, the find-first-{ + rfind-} span captures both groups
+    plus the prose between them, producing invalid JSON. The function
+    correctly raises rather than silently picking the wrong group.
+
+    This test pins the failure mode so a future "smarter fallback"
+    refactor (balanced-brace tokenisation, multiple-pass parsing) has
+    a concrete witness it has to update.
+    """
+    response = 'Bad shape: {x: 1}. Real answer: {"x": 1}'
+    with pytest.raises(json.JSONDecodeError):
+        _extract_json_from_response(response)
+
+
 def test_strips_surrounding_whitespace():
     """Leading/trailing whitespace doesn't break the bare-load path."""
     response = '   \n\n  {"a": 1}  \n  '
@@ -227,6 +242,90 @@ def test_call_anthropic_does_not_retry_on_auth_error(mock_anthropic_client):
     with pytest.raises(anthropic.AuthenticationError):
         llm._call_anthropic("u", "s")
     assert mock_anthropic_client.messages.create.call_count == 1
+
+
+# ---- retry policy as data: parametrized over (exception, expected_calls) ----
+#
+# This expresses the typed-allowlist contract declaratively. If a future
+# refactor of `_RETRY_LLM` accidentally widens the allowlist (e.g. to
+# `(Exception,)`) or drops `stop_after_attempt(5)`, the auth-error case
+# (1 expected call) and the rate-limit case (5 expected calls) drift in
+# opposite directions and at least one parametrize-case fails. A single
+# count==1 test on its own would not catch a wider allowlist combined
+# with an unbounded retry — the parametrization makes the discriminator
+# explicit.
+
+
+@pytest.mark.parametrize(
+    "make_exc, expected_calls, description",
+    [
+        (
+            lambda: anthropic.RateLimitError(
+                message="rate limit",
+                response=MagicMock(status_code=429),
+                body=None,
+            ),
+            5,
+            "rate_limit_retries_5x",
+        ),
+        (
+            lambda: anthropic.APIConnectionError(request=MagicMock()),
+            5,
+            "connection_retries_5x",
+        ),
+        (
+            lambda: anthropic.AuthenticationError(
+                message="bad key",
+                response=MagicMock(status_code=401),
+                body=None,
+            ),
+            1,
+            "auth_does_not_retry",
+        ),
+    ],
+    ids=lambda v: v if isinstance(v, str) else "",
+)
+def test_anthropic_retry_policy_per_exception_type(
+    mock_anthropic_client, make_exc, expected_calls, description
+):
+    """The retry policy is a typed allowlist with stop_after_attempt(5).
+    Transient errors → 5 calls then reraise. Permanent errors → 1 call then reraise.
+    """
+    exc = make_exc()
+    mock_anthropic_client.messages.create.side_effect = exc
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(type(exc)):
+        llm._call_anthropic("u", "s")
+    assert mock_anthropic_client.messages.create.call_count == expected_calls
+
+
+# ---- mock-fidelity edge case: non-text content[0] ----
+
+
+def test_call_anthropic_raises_attribute_error_on_non_text_first_block(
+    mock_anthropic_client,
+):
+    """Pin the current failure mode: production reads `response.content[0].text`
+    unconditionally. If the SDK returns a non-text block first (tool_use,
+    refusal block, future block types), an AttributeError surfaces.
+
+    This test exists to lock in the failure surface so a future hardening
+    fix (iterate to find a TextBlock, or guard against tool_use blocks)
+    has a concrete witness it must update — not to bless the current
+    behaviour as desirable. When/if the production code is hardened to
+    skip non-text blocks, update this test to assert success returns the
+    second block's text instead.
+    """
+    # Block 0 has no `text` attribute (spec=[] disallows arbitrary attr access);
+    # block 1 is a normal text block.
+    block_zero = MagicMock(spec=[])  # no `text` attr at all
+    block_one = MagicMock(text="actual answer")
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[block_zero, block_one]
+    )
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(AttributeError):
+        llm._call_anthropic("u", "s")
 
 
 # ---- _call_openai ----

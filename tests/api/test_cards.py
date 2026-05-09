@@ -11,46 +11,22 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from backend.db.models import (
-    Card,
     CardRejection,
     CardStatus,
 )
-from backend.db.models import (
-    Session as DBSession,
-)
 
-# ---------- Local helpers ----------
-
-
-def _make_session(db, llm_provider="openai"):
-    s = DBSession(filename="t.pdf", file_path="/tmp/t.pdf", llm_provider=llm_provider)
-    db.add(s)
-    db.commit()
-    db.refresh(s)
-    return s
-
-
-def _make_card(db, session_id, status=None, front="Q", back="A"):
-    c = Card(
-        session_id=session_id,
-        front=front,
-        back=back,
-        tags=["t"],
-        status=status or CardStatus.PENDING.value,
-    )
-    db.add(c)
-    db.commit()
-    db.refresh(c)
-    return c
+# Helpers `_make_session` / `_make_card` were moved to the conftest
+# `make_session` / `make_card` factory fixtures (Finding #5 in
+# CRITIQUE.md). Tests get them as arguments.
 
 
 # ---------- GET /session/{id} ----------
 
 
-def test_get_session_cards_returns_cards(client, db_session):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id, front="Q1")
-    _make_card(db_session, s.id, front="Q2")
+def test_get_session_cards_returns_cards(client, db_session, make_session, make_card):
+    s = make_session()
+    make_card(s.id, front="Q1")
+    make_card(s.id, front="Q2")
 
     response = client.get(f"/api/v1/cards/session/{s.id}")
     assert response.status_code == 200
@@ -59,10 +35,10 @@ def test_get_session_cards_returns_cards(client, db_session):
     assert {c["front"] for c in payload} == {"Q1", "Q2"}
 
 
-def test_get_session_cards_filters_by_status(client, db_session):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id, status=CardStatus.APPROVED.value)
-    _make_card(db_session, s.id, status=CardStatus.PENDING.value)
+def test_get_session_cards_filters_by_status(client, db_session, make_session, make_card):
+    s = make_session()
+    make_card(s.id, status=CardStatus.APPROVED.value)
+    make_card(s.id, status=CardStatus.PENDING.value)
 
     response = client.get(
         f"/api/v1/cards/session/{s.id}", params={"status": "approved"}
@@ -81,9 +57,9 @@ def test_get_session_cards_returns_404_for_missing_session(client):
 # ---------- GET /{id} ----------
 
 
-def test_get_card_detail_returns_card_with_rejections(client, db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_get_card_detail_returns_card_with_rejections(client, db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
     db_session.add(CardRejection(card_id=c.id, reason="r", rejection_type="unclear"))
     db_session.commit()
 
@@ -103,9 +79,9 @@ def test_get_card_detail_returns_404_for_missing(client):
 # ---------- PATCH /{id}/approve ----------
 
 
-def test_approve_card_endpoint_returns_200_with_updated_card(client, db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_approve_card_endpoint_returns_200_with_updated_card(client, db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
 
     response = client.patch(f"/api/v1/cards/{c.id}/approve")
     assert response.status_code == 200
@@ -120,9 +96,9 @@ def test_approve_card_endpoint_returns_404_for_missing(client):
 # ---------- PATCH /{id}/reject ----------
 
 
-def test_reject_card_endpoint_creates_rejection(client, db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)
+def test_reject_card_endpoint_creates_rejection(client, db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id)
 
     response = client.patch(
         f"/api/v1/cards/{c.id}/reject",
@@ -143,9 +119,9 @@ def test_reject_card_endpoint_returns_404_for_missing(client):
 # ---------- PATCH /{id}/edit ----------
 
 
-def test_edit_card_endpoint_updates_content(client, db_session):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id, front="orig", back="orig")
+def test_edit_card_endpoint_updates_content(client, db_session, make_session, make_card):
+    s = make_session()
+    c = make_card(s.id, front="orig", back="orig")
 
     response = client.patch(
         f"/api/v1/cards/{c.id}/edit",
@@ -165,9 +141,9 @@ def test_edit_card_endpoint_returns_404_for_missing(client):
 # ---------- POST /{id}/auto-correct ----------
 
 
-def test_auto_correct_endpoint_uses_llm_to_improve(client, db_session, monkeypatch):
-    s = _make_session(db_session, llm_provider="anthropic")
-    c = _make_card(db_session, s.id, status=CardStatus.REJECTED.value)
+def test_auto_correct_endpoint_uses_llm_to_improve(client, db_session, monkeypatch, make_session, make_card):
+    s = make_session(llm_provider="anthropic")
+    c = make_card(s.id, status=CardStatus.REJECTED.value)
     db_session.add(
         CardRejection(card_id=c.id, reason="vague", rejection_type="unclear")
     )
@@ -195,10 +171,10 @@ def test_auto_correct_endpoint_returns_404_for_missing_card(client):
 
 
 def test_auto_correct_endpoint_returns_400_when_no_rejection_history(
-    client, db_session, monkeypatch
+    client, db_session, monkeypatch, make_session, make_card
 ):
-    s = _make_session(db_session)
-    c = _make_card(db_session, s.id)  # no rejection record
+    s = make_session()
+    c = make_card(s.id)  # no rejection record
 
     fake_llm = MagicMock()
     monkeypatch.setattr(
@@ -213,9 +189,9 @@ def test_auto_correct_endpoint_returns_400_when_no_rejection_history(
 # ---------- POST /batch/approve ----------
 
 
-def test_batch_approve_returns_processed_count(client, db_session):
-    s = _make_session(db_session)
-    ids = [_make_card(db_session, s.id).id for _ in range(3)]
+def test_batch_approve_returns_processed_count(client, db_session, make_session, make_card):
+    s = make_session()
+    ids = [make_card(s.id).id for _ in range(3)]
 
     response = client.post("/api/v1/cards/batch/approve", json={"card_ids": ids})
     assert response.status_code == 200
@@ -227,9 +203,9 @@ def test_batch_approve_returns_processed_count(client, db_session):
 # ---------- POST /batch/reject ----------
 
 
-def test_batch_reject_creates_rejections(client, db_session):
-    s = _make_session(db_session)
-    ids = [_make_card(db_session, s.id).id for _ in range(2)]
+def test_batch_reject_creates_rejections(client, db_session, make_session, make_card):
+    s = make_session()
+    ids = [make_card(s.id).id for _ in range(2)]
 
     response = client.post(
         "/api/v1/cards/batch/reject",

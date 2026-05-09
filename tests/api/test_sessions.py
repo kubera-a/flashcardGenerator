@@ -24,24 +24,26 @@ from backend.db.models import (
     Session as DBSession,
 )
 
-# ---------- Local helpers ----------
+# Local helper wraps the conftest `make_session` factory with this file's
+# session-specific defaults (lecture.pdf, anthropic provider, READY status,
+# 5 chunks). The shared factory is in `tests/conftest.py` per Finding #5
+# in CRITIQUE.md; this thin wrapper keeps every test in this file from
+# having to repeat the overrides.
+
+_SESSIONS_DEFAULTS = {
+    "filename": "lecture.pdf",
+    "file_path": "/tmp/lecture.pdf",
+    "llm_provider": "anthropic",
+    "status": SessionStatus.READY.value,
+    "total_chunks": 5,
+    "processed_chunks": 5,
+}
 
 
-def _make_session(db, **overrides):
-    defaults = {
-        "filename": "lecture.pdf",
-        "file_path": "/tmp/lecture.pdf",
-        "llm_provider": "anthropic",
-        "status": SessionStatus.READY.value,
-        "total_chunks": 5,
-        "processed_chunks": 5,
-    }
-    defaults.update(overrides)
-    s = DBSession(**defaults)
-    db.add(s)
-    db.commit()
-    db.refresh(s)
-    return s
+def _seed_session(make_session, **overrides):
+    """Wrapper: apply this file's session-specific defaults, then any overrides."""
+    args = {**_SESSIONS_DEFAULTS, **overrides}
+    return make_session(**args)
 
 
 # ---------- GET / (list_sessions) ----------
@@ -53,8 +55,8 @@ def test_list_sessions_returns_empty_list_when_no_sessions(client):
     assert response.json() == []
 
 
-def test_list_sessions_returns_sessions_with_stats(client, db_session):
-    s = _make_session(db_session)
+def test_list_sessions_returns_sessions_with_stats(client, db_session, make_session):
+    s = _seed_session(make_session)
     db_session.add_all(
         [
             Card(
@@ -93,8 +95,8 @@ def test_get_session_returns_404_for_missing(client):
     assert response.status_code == 404
 
 
-def test_get_session_returns_session_with_stats(client, db_session):
-    s = _make_session(db_session, filename="alpha.pdf")
+def test_get_session_returns_session_with_stats(client, db_session, make_session):
+    s = _seed_session(make_session, filename="alpha.pdf")
     response = client.get(f"/api/v1/sessions/{s.id}")
     assert response.status_code == 200
     payload = response.json()
@@ -105,8 +107,8 @@ def test_get_session_returns_session_with_stats(client, db_session):
 # ---------- GET /{id}/status ----------
 
 
-def test_get_session_status_returns_progress_percent(client, db_session):
-    s = _make_session(db_session, total_chunks=10, processed_chunks=4)
+def test_get_session_status_returns_progress_percent(client, db_session, make_session):
+    s = _seed_session(make_session, total_chunks=10, processed_chunks=4)
     response = client.get(f"/api/v1/sessions/{s.id}/status")
     assert response.status_code == 200
     payload = response.json()
@@ -114,9 +116,9 @@ def test_get_session_status_returns_progress_percent(client, db_session):
     assert payload["progress_percent"] == 40.0
 
 
-def test_get_session_status_handles_zero_chunks(client, db_session):
+def test_get_session_status_handles_zero_chunks(client, db_session, make_session):
     """Avoid DivisionByZero when total_chunks is 0 (right after upload)."""
-    s = _make_session(db_session, total_chunks=0, processed_chunks=0)
+    s = _seed_session(make_session, total_chunks=0, processed_chunks=0)
     response = client.get(f"/api/v1/sessions/{s.id}/status")
     assert response.status_code == 200
     assert response.json()["progress_percent"] == 0.0
@@ -130,8 +132,8 @@ def test_get_session_status_returns_404_for_missing(client):
 # ---------- PATCH /{id}/rename ----------
 
 
-def test_rename_session_updates_display_name(client, db_session):
-    s = _make_session(db_session)
+def test_rename_session_updates_display_name(client, db_session, make_session):
+    s = _seed_session(make_session)
     response = client.patch(
         f"/api/v1/sessions/{s.id}/rename",
         json={"display_name": "  My Lecture Notes  "},
@@ -148,8 +150,8 @@ def test_rename_session_returns_404_for_missing(client):
 # ---------- POST /{id}/finalize ----------
 
 
-def test_finalize_session_marks_finalized(client, db_session, seed_active_prompt):
-    s = _make_session(db_session, prompt_version_id=seed_active_prompt.id)
+def test_finalize_session_marks_finalized(client, db_session, seed_active_prompt, make_session):
+    s = _seed_session(make_session, prompt_version_id=seed_active_prompt.id)
     response = client.post(f"/api/v1/sessions/{s.id}/finalize")
     assert response.status_code == 200
     payload = response.json()
@@ -157,10 +159,10 @@ def test_finalize_session_marks_finalized(client, db_session, seed_active_prompt
 
 
 def test_finalize_session_returns_400_when_already_finalized(
-    client, db_session, seed_active_prompt
+    client, db_session, seed_active_prompt, make_session
 ):
-    s = _make_session(
-        db_session,
+    s = _seed_session(
+        make_session,
         prompt_version_id=seed_active_prompt.id,
         status=SessionStatus.FINALIZED.value,
     )
@@ -176,8 +178,8 @@ def test_finalize_session_returns_404_for_missing(client):
 # ---------- DELETE /{id} ----------
 
 
-def test_delete_session_returns_204_and_removes_row(client, db_session):
-    s = _make_session(db_session)
+def test_delete_session_returns_204_and_removes_row(client, db_session, make_session):
+    s = _seed_session(make_session)
     response = client.delete(f"/api/v1/sessions/{s.id}")
     assert response.status_code == 200
     assert response.json() == {"message": "Session deleted successfully"}
@@ -186,8 +188,8 @@ def test_delete_session_returns_204_and_removes_row(client, db_session):
     assert db_session.query(DBSession).filter_by(id=s.id).first() is None
 
 
-def test_delete_session_cascades_to_cards(client, db_session):
-    s = _make_session(db_session)
+def test_delete_session_cascades_to_cards(client, db_session, make_session):
+    s = _seed_session(make_session)
     db_session.add(Card(session_id=s.id, front="Q", back="A", tags=[]))
     db_session.commit()
 

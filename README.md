@@ -214,8 +214,17 @@ Test configuration lives in `pyproject.toml` under `[tool.pytest.ini_options]`
 
 The shared fixtures (in-memory SQLite per test, FastAPI `TestClient` with
 `get_db` dependency overrides, `MagicMock`-based Anthropic / OpenAI client
-fixtures, autouse `time.sleep` short-circuit) live in `tests/conftest.py`.
-See `learning-docs/06-pytest-fixtures-sdk-mocking.md` for the design notes.
+fixtures, autouse `time.sleep` short-circuit, `make_session` / `make_card`
+DB-row factories) live in `tests/conftest.py`. See
+`learning-docs/06-pytest-fixtures-sdk-mocking.md` for the design notes.
+
+**Note on coverage numbers.** The headline coverage on
+`backend/api/v1/sessions.py` (~40%) and `backend/api/v1/export.py` (~37%)
+reflects only the *non-upload, non-AnkiConnect* routes. The upload-PDF
+and AnkiConnect-export branches are intentionally out of M5's scope —
+they require filesystem and live-HTTP test fixtures that are tracked
+for a separate milestone. The covered surface (list, get, status,
+rename, finalize, delete; CSV export, list, download) is healthy.
 
 `session_service` and the `images` / `prompts` API routers are intentionally
 not covered yet; see `REVIEW-m5-tests.md` (when present) for the residual

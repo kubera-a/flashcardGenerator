@@ -48,6 +48,74 @@ def test_extract_chapters_returns_empty_for_no_outline(tmp_pdf):
     assert chapters == []
 
 
+def _make_pdf_with_bookmarks(path, bookmarks: list[tuple[str, int]], pages: int = 5):
+    """Build a multi-page PDF with top-level outline bookmarks.
+
+    `bookmarks` is a list of (title, page_index) pairs. Returns the path.
+    """
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=612, height=792)
+    for title, page_idx in bookmarks:
+        writer.add_outline_item(title, page_idx)
+    with path.open("wb") as f:
+        writer.write(f)
+    return path
+
+
+def test_extract_chapters_returns_chapter_list_for_bookmarked_pdf(tmp_path):
+    """End-page is computed as `next_chapter_start - 1`; the last chapter's
+    end-page is the last page in the document. This test pins the
+    boundary calculation that's hard to reason about by inspection."""
+    src = _make_pdf_with_bookmarks(
+        tmp_path / "book.pdf",
+        bookmarks=[("Chapter 1", 0), ("Chapter 2", 2), ("Chapter 3", 4)],
+        pages=5,
+    )
+    reader = PdfReader(str(src))
+    chapters = pdf_service.extract_chapters(reader)
+
+    assert len(chapters) == 3
+    assert chapters[0]["title"] == "Chapter 1"
+    assert chapters[0]["start_page"] == 0
+    assert chapters[0]["end_page"] == 1  # 2 - 1
+    assert chapters[1]["title"] == "Chapter 2"
+    assert chapters[1]["start_page"] == 2
+    assert chapters[1]["end_page"] == 3  # 4 - 1
+    assert chapters[2]["title"] == "Chapter 3"
+    assert chapters[2]["start_page"] == 4
+    assert chapters[2]["end_page"] == 4  # last chapter → last page (5 - 1)
+
+
+def test_extract_chapters_handles_single_bookmark(tmp_path):
+    """A PDF with one bookmark — end_page is the document's last page."""
+    src = _make_pdf_with_bookmarks(
+        tmp_path / "single.pdf",
+        bookmarks=[("Only Chapter", 0)],
+        pages=3,
+    )
+    reader = PdfReader(str(src))
+    chapters = pdf_service.extract_chapters(reader)
+    assert len(chapters) == 1
+    assert chapters[0]["start_page"] == 0
+    assert chapters[0]["end_page"] == 2
+
+
+def test_get_pages_for_chapters_real_pdf_end_to_end(tmp_path):
+    """Integration: real PDF with bookmarks → expand chapter indices to pages.
+    Complements the stubbed unit test by exercising `get_pdf_info` →
+    `extract_chapters` → `get_pages_for_chapters` end-to-end.
+    """
+    src = _make_pdf_with_bookmarks(
+        tmp_path / "book.pdf",
+        bookmarks=[("Ch1", 0), ("Ch2", 2), ("Ch3", 4)],
+        pages=5,
+    )
+    pages = pdf_service.get_pages_for_chapters(src, [0, 2])
+    # Ch1 covers pages 0-1; Ch3 covers page 4. Sorted, deduped.
+    assert pages == [0, 1, 4]
+
+
 # ---------- get_pages_for_chapters ----------
 
 

@@ -14,13 +14,12 @@ from __future__ import annotations
 
 import pytest
 
-from backend.db.models import (
-    Card,
-    CardStatus,
-)
-from backend.db.models import (
-    Session as DBSession,
-)
+from backend.db.models import CardStatus
+
+# Helpers wrap conftest's `make_session` / `make_card` factories with this
+# file's specifics (lecture.pdf source, anthropic provider, APPROVED card
+# default for export tests). The conftest factories are in
+# `tests/conftest.py` per Finding #5 in CRITIQUE.md.
 
 
 @pytest.fixture
@@ -38,38 +37,32 @@ def export_dir(tmp_path, monkeypatch):
     return d
 
 
-def _make_session(db, filename="lecture.pdf", display_name=None):
-    s = DBSession(
+def _seed_session(make_session, filename="lecture.pdf", display_name=None):
+    """Wrapper: build an export-ready session (anthropic, lecture.pdf)."""
+    return make_session(
         filename=filename,
         file_path=f"/tmp/{filename}",
         llm_provider="anthropic",
         display_name=display_name,
     )
-    db.add(s)
-    db.commit()
-    db.refresh(s)
-    return s
 
 
-def _make_card(db, session_id, status=None, front="Q", back="A"):
-    c = Card(
-        session_id=session_id,
+def _seed_card(make_card, session_id, status=None, front="Q", back="A"):
+    """Wrapper: build an APPROVED-by-default card with tag1."""
+    return make_card(
+        session_id,
         front=front,
         back=back,
         tags=["tag1"],
         status=status or CardStatus.APPROVED.value,
     )
-    db.add(c)
-    db.commit()
-    db.refresh(c)
-    return c
 
 
 # ---------- POST /session/{id} (CSV export) ----------
 
 
-def test_export_session_returns_400_when_no_cards(client, db_session, export_dir):
-    s = _make_session(db_session)
+def test_export_session_returns_400_when_no_cards(client, db_session, export_dir, make_session):
+    s = _seed_session(make_session)
     response = client.post(f"/api/v1/export/session/{s.id}")
     assert response.status_code == 400
     assert "No cards" in response.json()["detail"]
@@ -80,12 +73,12 @@ def test_export_session_returns_404_for_missing_session(client, export_dir):
     assert response.status_code == 404
 
 
-def test_export_session_writes_csv_and_returns_metadata(client, db_session, export_dir):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id, front="Q1", back="A1")
-    _make_card(db_session, s.id, front="Q2", back="A2")
+def test_export_session_writes_csv_and_returns_metadata(client, db_session, export_dir, make_session, make_card):
+    s = _seed_session(make_session)
+    _seed_card(make_card, s.id, front="Q1", back="A1")
+    _seed_card(make_card, s.id, front="Q2", back="A2")
     # Rejected cards are excluded from export.
-    _make_card(db_session, s.id, status=CardStatus.REJECTED.value, front="bad")
+    _seed_card(make_card, s.id, status=CardStatus.REJECTED.value, front="bad")
 
     response = client.post(f"/api/v1/export/session/{s.id}")
     assert response.status_code == 200
@@ -103,15 +96,64 @@ def test_export_session_writes_csv_and_returns_metadata(client, db_session, expo
     assert "Q2" in content
     assert "bad" not in content  # rejected card excluded
 
+    # The API-route download path should serve the same content. The
+    # `/exports/...` URL in `download_url` is a static-files mount which
+    # may or may not be wired up in TestClient; the API route at
+    # `/api/v1/export/download/{filename}` is the canonical reachability
+    # check and is exercised by `test_download_export_returns_csv_content`
+    # using the same filename, so we don't double-probe here. We do
+    # confirm the static-mount URL is well-formed.
+    assert payload["download_url"] == f"/exports/{payload['filename']}"
 
-def test_export_session_excludes_tags_when_requested(client, db_session, export_dir):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id)
+
+def test_export_session_excludes_tags_when_requested(client, db_session, export_dir, make_session, make_card):
+    """When include_tags=False, the CSV's tags column is empty for every row.
+
+    Asserting only on `status_code == 200` would be a false-passing test
+    (the parameter could be silently ignored). Instead, parse the CSV and
+    confirm the tag cell is empty.
+    """
+    import csv as _csv
+
+    s = _seed_session(make_session)
+    _seed_card(make_card, s.id, front="Q", back="A")
 
     response = client.post(
         f"/api/v1/export/session/{s.id}", json={"include_tags": False}
     )
     assert response.status_code == 200
+    csv_path = export_dir / response.json()["filename"]
+    assert csv_path.exists()
+
+    with csv_path.open(newline="") as f:
+        rows = list(_csv.reader(f))
+    # Header is ["front", "back", "tags"]; data rows follow.
+    assert rows[0] == ["front", "back", "tags"]
+    assert len(rows) == 2  # header + one card
+    data_row = rows[1]
+    assert data_row[0] == "Q"
+    assert data_row[1] == "A"
+    assert data_row[2] == ""  # tags excluded
+
+
+def test_export_session_includes_tags_by_default(client, db_session, export_dir, make_session, make_card):
+    """Mirror of the exclude-test: with include_tags omitted (default True),
+    the tag column is populated. Without this control test the
+    exclude-test could pass even if include_tags were always treated as
+    False."""
+    import csv as _csv
+
+    s = _seed_session(make_session)
+    _seed_card(make_card, s.id, front="Q", back="A")
+
+    response = client.post(f"/api/v1/export/session/{s.id}")
+    assert response.status_code == 200
+    csv_path = export_dir / response.json()["filename"]
+    with csv_path.open(newline="") as f:
+        rows = list(_csv.reader(f))
+    # Card was created with tags=["tag1"] in `_make_card`; the cell should
+    # contain at least "tag1" (AnkiExporter's _format_tags joins with spaces).
+    assert "tag1" in rows[1][2]
 
 
 # ---------- GET /list ----------
@@ -123,10 +165,10 @@ def test_list_exports_returns_empty_when_no_files(client, export_dir):
     assert response.json()["exports"] == []
 
 
-def test_list_exports_returns_entries_for_existing_csvs(client, db_session, export_dir):
+def test_list_exports_returns_entries_for_existing_csvs(client, db_session, export_dir, make_session, make_card):
     # Generate one real export first.
-    s = _make_session(db_session)
-    _make_card(db_session, s.id)
+    s = _seed_session(make_session)
+    _seed_card(make_card, s.id)
     client.post(f"/api/v1/export/session/{s.id}")
 
     response = client.get("/api/v1/export/list")
@@ -140,9 +182,9 @@ def test_list_exports_returns_entries_for_existing_csvs(client, db_session, expo
 # ---------- GET /download/{filename} ----------
 
 
-def test_download_export_returns_csv_content(client, db_session, export_dir):
-    s = _make_session(db_session)
-    _make_card(db_session, s.id, front="Q", back="A")
+def test_download_export_returns_csv_content(client, db_session, export_dir, make_session, make_card):
+    s = _seed_session(make_session)
+    _seed_card(make_card, s.id, front="Q", back="A")
     create_response = client.post(f"/api/v1/export/session/{s.id}")
     filename = create_response.json()["filename"]
 
