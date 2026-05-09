@@ -1,5 +1,7 @@
 """FastAPI application entry point."""
 
+import logging
+import logging.config
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -11,7 +13,13 @@ from backend.db.database import SessionLocal, init_db
 from backend.db.models import Session as DBSession
 from backend.db.models import SessionStatus
 from backend.services.prompt_service import seed_initial_prompts
-from config.settings import CORS_ALLOWED_ORIGINS, EXPORTS_DIR
+from config.settings import CORS_ALLOWED_ORIGINS, EXPORTS_DIR, LOGGING_CONFIG
+
+# Wire the configured logging dictConfig at module load — before any logger is
+# resolved by uvicorn or this app's lifespan handler. See M4 / REVIEW-m4-cleanup.md
+# for why this lives at module load rather than inside `lifespan`.
+logging.config.dictConfig(LOGGING_CONFIG)
+logger = logging.getLogger(__name__)
 
 
 def recover_stuck_sessions():
@@ -27,8 +35,9 @@ def recover_stuck_sessions():
             session.status = SessionStatus.FAILED.value
         if stuck:
             db.commit()
-            print(
-                f"Recovered {len(stuck)} stuck session(s) from 'processing' to 'failed'"
+            logger.info(
+                "Recovered %d stuck session(s) from 'processing' to 'failed'",
+                len(stuck),
             )
     finally:
         db.close()
