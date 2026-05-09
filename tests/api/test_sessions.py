@@ -29,6 +29,13 @@ from backend.db.models import (
 # 5 chunks). The shared factory is in `tests/conftest.py` per Finding #5
 # in CRITIQUE.md; this thin wrapper keeps every test in this file from
 # having to repeat the overrides.
+#
+# DESIGN NOTE: this wrapper-over-factory pattern is duplicated in
+# `tests/api/test_export.py`. If a third API test file ever needs its
+# own session-defaults preset, prefer promoting these wrappers to
+# conftest as named factories (e.g., `make_processing_session`,
+# `make_export_session`) rather than spawning a third local wrapper.
+# Two locals are tolerable; three is duplication.
 
 _SESSIONS_DEFAULTS = {
     "filename": "lecture.pdf",
@@ -150,7 +157,9 @@ def test_rename_session_returns_404_for_missing(client):
 # ---------- POST /{id}/finalize ----------
 
 
-def test_finalize_session_marks_finalized(client, db_session, seed_active_prompt, make_session):
+def test_finalize_session_marks_finalized(
+    client, db_session, seed_active_prompt, make_session
+):
     s = _seed_session(make_session, prompt_version_id=seed_active_prompt.id)
     response = client.post(f"/api/v1/sessions/{s.id}/finalize")
     assert response.status_code == 200

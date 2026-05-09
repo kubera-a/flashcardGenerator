@@ -99,7 +99,9 @@ def test_reject_card_raises_for_missing_id(db_session):
 # ---------- edit_card ----------
 
 
-def test_edit_card_preserves_original_on_first_edit(db_session, make_session, make_card):
+def test_edit_card_preserves_original_on_first_edit(
+    db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id, front="orig front", back="orig back")
     request = CardEditRequest(front="new front", back="new back", tags=["a"])
@@ -113,7 +115,9 @@ def test_edit_card_preserves_original_on_first_edit(db_session, make_session, ma
     assert result.status == CardStatus.EDITED.value
 
 
-def test_edit_card_does_not_overwrite_originals_on_second_edit(db_session, make_session, make_card):
+def test_edit_card_does_not_overwrite_originals_on_second_edit(
+    db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id, front="v1", back="v1")
     card_service.edit_card(db_session, c.id, CardEditRequest(front="v2", back="v2"))
@@ -132,7 +136,9 @@ def test_edit_card_raises_for_missing_id(db_session):
 # ---------- auto_correct_card ----------
 
 
-def test_auto_correct_card_uses_llm_to_improve(db_session, monkeypatch, make_session, make_card):
+def test_auto_correct_card_uses_llm_to_improve(
+    db_session, monkeypatch, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id, front="vague Q", back="vague A")
     # First reject the card so there's a rejection to base correction on.
@@ -165,7 +171,9 @@ def test_auto_correct_card_uses_llm_to_improve(db_session, monkeypatch, make_ses
     assert rejection.auto_corrected is True
 
 
-def test_auto_correct_raises_when_no_rejection_history(db_session, monkeypatch, make_session, make_card):
+def test_auto_correct_raises_when_no_rejection_history(
+    db_session, monkeypatch, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id)
     # No rejection record — auto_correct should refuse.
@@ -182,7 +190,9 @@ def test_auto_correct_raises_for_missing_card(db_session):
         card_service.auto_correct_card(db_session, 9999)
 
 
-def test_auto_correct_wraps_llm_failure(db_session, monkeypatch, make_session, make_card):
+def test_auto_correct_wraps_llm_failure(
+    db_session, monkeypatch, make_session, make_card
+):
     """If the LLM raises, the service translates it into a ValueError so the
     API layer can surface a clean 400."""
     s = make_session()
@@ -206,17 +216,25 @@ def test_auto_correct_wraps_llm_failure(db_session, monkeypatch, make_session, m
         card_service.auto_correct_card(db_session, c.id)
 
 
-def test_auto_correct_wraps_db_commit_failure(db_session, monkeypatch, make_session, make_card):
+def test_auto_correct_wraps_db_commit_failure(
+    db_session, monkeypatch, make_session, make_card
+):
     """The service's `except Exception` block ALSO wraps post-LLM DB failures
     (e.g., constraint violations on commit) into the same ValueError. This
-    test pins that contract: any failure inside the try-block surfaces as
-    a ValueError carrying a "Failed to auto-correct card" prefix.
+    test pins that contract using a realistic SQLAlchemy `IntegrityError`
+    — the actual failure mode production hits when a constraint fires
+    during commit.
 
-    If a future refactor narrows the except clause to LLM-only, this test
-    starts failing with the raw DB exception instead — that's the signal
-    to update both the service docstring and this test to reflect the new
-    contract (LLM-only wrap; DB errors propagate as 500-class).
+    Using `IntegrityError` rather than a generic `RuntimeError` matters:
+    if a future refactor narrows the except clause to specific LLM-side
+    types (e.g., `(json.JSONDecodeError, anthropic.APIError)`), this test
+    starts failing with the raw `IntegrityError` instead — that's the
+    signal to update both the service docstring and this test to reflect
+    the new contract (LLM-only wrap; DB errors propagate as 500-class).
+    A `RuntimeError` witness wouldn't catch that refactor cleanly.
     """
+    from sqlalchemy.exc import IntegrityError
+
     s = make_session()
     c = make_card(s.id, status=CardStatus.REJECTED.value)
     db_session.add(
@@ -237,9 +255,14 @@ def test_auto_correct_wraps_db_commit_failure(db_session, monkeypatch, make_sess
         "backend.services.card_service.LLMInterface", lambda **_: fake_llm
     )
 
-    # Force the DB commit inside the try-block to fail.
+    # Force the DB commit inside the try-block to fail with a realistic
+    # SQLAlchemy IntegrityError (the most common DB-layer failure mode).
     def _broken_commit():
-        raise RuntimeError("DB constraint violation")
+        raise IntegrityError(
+            statement="UPDATE cards SET front=...",
+            params={},
+            orig=Exception("UNIQUE constraint failed: cards.id"),
+        )
 
     monkeypatch.setattr(db_session, "commit", _broken_commit)
 
@@ -262,7 +285,9 @@ def test_batch_approve_processes_all_provided_ids(db_session, make_session, make
     assert all(c.status == CardStatus.APPROVED.value for c in cards)
 
 
-def test_batch_approve_counts_failures_for_missing_ids(db_session, make_session, make_card):
+def test_batch_approve_counts_failures_for_missing_ids(
+    db_session, make_session, make_card
+):
     s = make_session()
     ok = make_card(s.id).id
 
@@ -271,7 +296,9 @@ def test_batch_approve_counts_failures_for_missing_ids(db_session, make_session,
     assert result["failed"] == 2
 
 
-def test_batch_reject_creates_one_rejection_per_card(db_session, make_session, make_card):
+def test_batch_reject_creates_one_rejection_per_card(
+    db_session, make_session, make_card
+):
     s = make_session()
     ids = [make_card(s.id).id for _ in range(2)]
 

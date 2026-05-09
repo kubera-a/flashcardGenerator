@@ -102,10 +102,9 @@ def client(db_session) -> Generator[TestClient, None, None]:
     from backend.main import app
 
     def _get_db_override():
-        try:
-            yield db_session
-        finally:
-            pass  # cleanup happens in db_session's teardown
+        # Cleanup happens in `db_session`'s teardown; this generator
+        # just yields the test session for the duration of the request.
+        yield db_session
 
     app.dependency_overrides[get_db] = _get_db_override
     try:
@@ -131,24 +130,16 @@ def set_test_api_keys(monkeypatch):
     The double-patch (config.settings + modules.llm_interface) is required
     because `llm_interface.py` does `from config.settings import OPENAI_API_KEY`
     at module load, copying the name into its own namespace. Patching only
-    one location leaves the other binding stale. The post-patch assertions
-    below act as a tripwire: if a future refactor changes which name
-    `LLMInterface.__init__` reads, the assertion fails loudly instead of
-    letting tests silently use the wrong key path.
+    one location leaves the other binding stale. The double-patch's
+    correctness is verified by `tests/test_conftest_invariants.py` (a
+    single dedicated tripwire test), not by per-test assertions — so this
+    autouse fixture stays lean for pure-function tests that don't touch
+    LLM modules.
     """
-    import config.settings
-    import modules.llm_interface as _llm_mod
-
     monkeypatch.setattr("config.settings.OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr("config.settings.ANTHROPIC_API_KEY", "test-anthropic-key")
     monkeypatch.setattr("modules.llm_interface.OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr("modules.llm_interface.ANTHROPIC_API_KEY", "test-anthropic-key")
-
-    # Tripwire: both name paths must observe the patched value.
-    assert config.settings.OPENAI_API_KEY == "test-openai-key"
-    assert config.settings.ANTHROPIC_API_KEY == "test-anthropic-key"
-    assert _llm_mod.OPENAI_API_KEY == "test-openai-key"
-    assert _llm_mod.ANTHROPIC_API_KEY == "test-anthropic-key"
 
 
 @pytest.fixture(autouse=True)
@@ -161,19 +152,13 @@ def no_real_sleep(monkeypatch):
     function may be called positionally or with keyword args from inside
     tenacity's internals).
 
-    NOTE on autouse reach (CRITIQUE.md Finding #6): this fixture is
-    intentionally autouse to keep all retry-path tests fast without
-    requiring per-test opt-in. The trade-off is that any future test that
-    genuinely needs to assert on real `time.sleep` behaviour (debouncing,
-    polling, rate-limiter sleeps outside the LLM path) needs to opt out
-    explicitly. To opt out, override `time.sleep` back to the real
-    function inside the test:
-
-        import time as _time
-        monkeypatch.setattr("time.sleep", _time.__class__.__dict__["sleep"])
-
-    Or restructure the autouse-vs-opt-in choice when that need arises.
-    The shim is preserved as autouse pending a use case for opt-in.
+    Autouse: every test gets it. If a future test genuinely needs to assert
+    on real `time.sleep` behaviour (debouncing, polling, rate-limiter sleeps
+    outside the LLM path), restructure the choice when that need arises —
+    e.g. capture `time.sleep` in a module-level reference at import time
+    before this fixture patches it, and let opt-out tests restore from that
+    reference. The shim is preserved as autouse pending a concrete use case
+    for opt-in.
     """
     monkeypatch.setattr("time.sleep", lambda *_, **__: None)
 
@@ -209,6 +194,14 @@ def mock_openai_client(monkeypatch):
     form). The patch target uses dotted-attribute form because `llm_interface`
     does `import openai` (not `from openai import OpenAI`), so the consumer
     binding lives at `modules.llm_interface.openai.OpenAI`.
+
+    Known limit: this default shape only models the string-completion path
+    (`message.content`). Modern OpenAI responses can also carry
+    `message.tool_calls` (tool-use) or `message.refusal` (safety) fields.
+    Tests that exercise those code paths must construct their own MagicMock
+    with the appropriate attributes — mirror the approach in
+    `test_call_anthropic_raises_attribute_error_on_non_text_first_block`
+    in `tests/test_llm_interface.py`.
     """
     fake_client = MagicMock()
     fake_client.chat.completions.create.return_value = MagicMock(
@@ -275,10 +268,19 @@ def patch_session_local(db_session, monkeypatch):
 
 @pytest.fixture
 def seed_active_prompt(db_session):
-    """Insert a row into `prompt_versions` so services depending on an active
-    generation prompt have something to find.
+    """Insert a single active GENERATION prompt row so services depending
+    on an active generation prompt have something to find.
 
     Returns the inserted PromptVersion so tests can reference its id.
+
+    Contract: the fixture inserts exactly one `is_active=True` row of type
+    GENERATION. Tests that need additional active prompts of the same type
+    (or a multi-version-then-deactivate scenario) should NOT layer more
+    `is_active=True` rows on top of this fixture's row — production likely
+    enforces a "one active per type" invariant, and the service helpers
+    (`get_active_prompt`) return only the FIRST match. To test multi-version
+    flows, deactivate this fixture's row first or set up the rows manually
+    without using this fixture.
     """
     from backend.db.models import PromptType, PromptVersion
 

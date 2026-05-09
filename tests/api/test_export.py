@@ -20,6 +20,12 @@ from backend.db.models import CardStatus
 # file's specifics (lecture.pdf source, anthropic provider, APPROVED card
 # default for export tests). The conftest factories are in
 # `tests/conftest.py` per Finding #5 in CRITIQUE.md.
+#
+# DESIGN NOTE: same wrapper-over-factory pattern as `tests/api/test_sessions.py`.
+# Two file-specific wrappers are the steady state for now. If a third API
+# test file needs its own preset, promote these to conftest as named
+# factories (e.g., `make_export_session`) instead of spawning a third
+# local wrapper.
 
 
 @pytest.fixture
@@ -61,7 +67,9 @@ def _seed_card(make_card, session_id, status=None, front="Q", back="A"):
 # ---------- POST /session/{id} (CSV export) ----------
 
 
-def test_export_session_returns_400_when_no_cards(client, db_session, export_dir, make_session):
+def test_export_session_returns_400_when_no_cards(
+    client, db_session, export_dir, make_session
+):
     s = _seed_session(make_session)
     response = client.post(f"/api/v1/export/session/{s.id}")
     assert response.status_code == 400
@@ -73,7 +81,9 @@ def test_export_session_returns_404_for_missing_session(client, export_dir):
     assert response.status_code == 404
 
 
-def test_export_session_writes_csv_and_returns_metadata(client, db_session, export_dir, make_session, make_card):
+def test_export_session_writes_csv_and_returns_metadata(
+    client, db_session, export_dir, make_session, make_card
+):
     s = _seed_session(make_session)
     _seed_card(make_card, s.id, front="Q1", back="A1")
     _seed_card(make_card, s.id, front="Q2", back="A2")
@@ -106,7 +116,9 @@ def test_export_session_writes_csv_and_returns_metadata(client, db_session, expo
     assert payload["download_url"] == f"/exports/{payload['filename']}"
 
 
-def test_export_session_excludes_tags_when_requested(client, db_session, export_dir, make_session, make_card):
+def test_export_session_excludes_tags_when_requested(
+    client, db_session, export_dir, make_session, make_card
+):
     """When include_tags=False, the CSV's tags column is empty for every row.
 
     Asserting only on `status_code == 200` would be a false-passing test
@@ -136,7 +148,9 @@ def test_export_session_excludes_tags_when_requested(client, db_session, export_
     assert data_row[2] == ""  # tags excluded
 
 
-def test_export_session_includes_tags_by_default(client, db_session, export_dir, make_session, make_card):
+def test_export_session_includes_tags_by_default(
+    client, db_session, export_dir, make_session, make_card
+):
     """Mirror of the exclude-test: with include_tags omitted (default True),
     the tag column is populated. Without this control test the
     exclude-test could pass even if include_tags were always treated as
@@ -165,7 +179,9 @@ def test_list_exports_returns_empty_when_no_files(client, export_dir):
     assert response.json()["exports"] == []
 
 
-def test_list_exports_returns_entries_for_existing_csvs(client, db_session, export_dir, make_session, make_card):
+def test_list_exports_returns_entries_for_existing_csvs(
+    client, db_session, export_dir, make_session, make_card
+):
     # Generate one real export first.
     s = _seed_session(make_session)
     _seed_card(make_card, s.id)
@@ -182,7 +198,9 @@ def test_list_exports_returns_entries_for_existing_csvs(client, db_session, expo
 # ---------- GET /download/{filename} ----------
 
 
-def test_download_export_returns_csv_content(client, db_session, export_dir, make_session, make_card):
+def test_download_export_returns_csv_content(
+    client, db_session, export_dir, make_session, make_card
+):
     s = _seed_session(make_session)
     _seed_card(make_card, s.id, front="Q", back="A")
     create_response = client.post(f"/api/v1/export/session/{s.id}")

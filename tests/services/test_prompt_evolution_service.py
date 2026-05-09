@@ -54,7 +54,9 @@ def test_analyze_rejection_patterns_empty_input(db_session):
     assert pes._analyze_rejection_patterns(db_session, []) == {}
 
 
-def test_analyze_rejection_patterns_aggregates_by_type(db_session, seed_active_prompt, make_session, make_card):
+def test_analyze_rejection_patterns_aggregates_by_type(
+    db_session, seed_active_prompt, make_session, make_card
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     rejected_cards = []
     for rt, reason in [
@@ -88,16 +90,21 @@ def test_analyze_session_returns_none_when_session_missing(
 
 
 def test_analyze_session_returns_none_when_no_cards(
-    db_session, patch_session_local, seed_active_prompt
-, make_session):
+    db_session, patch_session_local, seed_active_prompt, make_session
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     patch_session_local(_PES_MODULE)
     assert pes.analyze_session_and_generate_suggestion(session_id=s.id) is None
 
 
 def test_analyze_session_returns_none_when_only_approved_cards(
-    db_session, patch_session_local, monkeypatch, seed_active_prompt
-, make_session, make_card):
+    db_session,
+    patch_session_local,
+    monkeypatch,
+    seed_active_prompt,
+    make_session,
+    make_card,
+):
     """If there are no rejections or edits, there's nothing to learn from —
     the service short-circuits without calling the LLM."""
     s = make_session(prompt_version_id=seed_active_prompt.id)
@@ -112,8 +119,13 @@ def test_analyze_session_returns_none_when_only_approved_cards(
 
 
 def test_analyze_session_creates_suggestion_record_on_happy_path(
-    db_session, patch_session_local, monkeypatch, seed_active_prompt
-, make_session, make_card):
+    db_session,
+    patch_session_local,
+    monkeypatch,
+    seed_active_prompt,
+    make_session,
+    make_card,
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     rejected = make_card(s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id, "unclear", "too vague")
@@ -140,8 +152,13 @@ def test_analyze_session_creates_suggestion_record_on_happy_path(
 
 
 def test_analyze_session_returns_none_when_llm_fails(
-    db_session, patch_session_local, monkeypatch, seed_active_prompt
-, make_session, make_card):
+    db_session,
+    patch_session_local,
+    monkeypatch,
+    seed_active_prompt,
+    make_session,
+    make_card,
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     rejected = make_card(s.id, status=CardStatus.REJECTED.value)
     _add_rejection(db_session, rejected.id)
@@ -158,6 +175,10 @@ def test_analyze_session_returns_none_when_llm_fails(
 # ---------- approve_suggestion / reject_suggestion ----------
 
 
+# Single-file helper — kept local because only this file builds
+# PromptSuggestion rows. If another test file ever needs it, promote to
+# conftest as `make_suggestion` (mirrors the `make_session` /
+# `make_card` factories).
 def _make_suggestion(db, prompt_version_id, session_id):
     sug = PromptSuggestion(
         prompt_version_id=prompt_version_id,
@@ -175,8 +196,8 @@ def _make_suggestion(db, prompt_version_id, session_id):
 
 
 def test_approve_suggestion_creates_new_active_version_and_deactivates_old(
-    db_session, seed_active_prompt
-, make_session):
+    db_session, seed_active_prompt, make_session
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     sug = _make_suggestion(db_session, seed_active_prompt.id, s.id)
 
@@ -220,8 +241,8 @@ def test_reject_suggestion_raises_for_missing_id(db_session):
 
 
 def test_get_pending_suggestions_orders_by_created_at_desc(
-    db_session, seed_active_prompt
-, make_session):
+    db_session, seed_active_prompt, make_session
+):
     s = make_session(prompt_version_id=seed_active_prompt.id)
     sug1 = _make_suggestion(db_session, seed_active_prompt.id, s.id)
     sug2 = _make_suggestion(db_session, seed_active_prompt.id, s.id)

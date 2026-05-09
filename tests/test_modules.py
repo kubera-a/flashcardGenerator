@@ -44,17 +44,17 @@ class TestPDFProcessor:
             assert metadata["subject"] == "Test Subject"
             assert metadata["page_count"] == 2
 
+    # TODO: file ROADMAP item for `clean_text` correctness fix, then update
+    # the xfail reason below to reference it.
     @pytest.mark.xfail(
         strict=False,
         reason=(
-            "Pre-existing failure (predates M5). `clean_text` does "
-            "`' '.join(cleaned_text.split())` after the per-line filter, which "
-            "collapses 'This is a header' onto the main content line, so the "
-            "`'This is a header' not in cleaned_text` assertion can't hold. "
-            "Marked xfail in M5 (test-coverage milestone) — fix belongs in a "
-            "separate `clean_text` correctness ticket; rewriting it here would "
-            "expand M5's scope and risk regressions in callers that depend on "
-            "the current single-line behaviour."
+            "Pre-existing failure: `clean_text` does "
+            "`' '.join(cleaned_text.split())` after the per-line filter, "
+            "collapsing 'This is a header' onto the main content line — so "
+            "`'This is a header' not in cleaned_text` cannot hold. Fix is "
+            "deferred to a dedicated `clean_text` correctness ticket; "
+            "rewriting here risks unexpected caller regressions."
         ),
     )
     def test_clean_text(self):

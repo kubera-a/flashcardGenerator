@@ -35,7 +35,9 @@ def test_get_session_cards_returns_cards(client, db_session, make_session, make_
     assert {c["front"] for c in payload} == {"Q1", "Q2"}
 
 
-def test_get_session_cards_filters_by_status(client, db_session, make_session, make_card):
+def test_get_session_cards_filters_by_status(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     make_card(s.id, status=CardStatus.APPROVED.value)
     make_card(s.id, status=CardStatus.PENDING.value)
@@ -57,7 +59,9 @@ def test_get_session_cards_returns_404_for_missing_session(client):
 # ---------- GET /{id} ----------
 
 
-def test_get_card_detail_returns_card_with_rejections(client, db_session, make_session, make_card):
+def test_get_card_detail_returns_card_with_rejections(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id)
     db_session.add(CardRejection(card_id=c.id, reason="r", rejection_type="unclear"))
@@ -79,7 +83,9 @@ def test_get_card_detail_returns_404_for_missing(client):
 # ---------- PATCH /{id}/approve ----------
 
 
-def test_approve_card_endpoint_returns_200_with_updated_card(client, db_session, make_session, make_card):
+def test_approve_card_endpoint_returns_200_with_updated_card(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id)
 
@@ -96,7 +102,9 @@ def test_approve_card_endpoint_returns_404_for_missing(client):
 # ---------- PATCH /{id}/reject ----------
 
 
-def test_reject_card_endpoint_creates_rejection(client, db_session, make_session, make_card):
+def test_reject_card_endpoint_creates_rejection(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id)
 
@@ -119,7 +127,9 @@ def test_reject_card_endpoint_returns_404_for_missing(client):
 # ---------- PATCH /{id}/edit ----------
 
 
-def test_edit_card_endpoint_updates_content(client, db_session, make_session, make_card):
+def test_edit_card_endpoint_updates_content(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     c = make_card(s.id, front="orig", back="orig")
 
@@ -141,7 +151,9 @@ def test_edit_card_endpoint_returns_404_for_missing(client):
 # ---------- POST /{id}/auto-correct ----------
 
 
-def test_auto_correct_endpoint_uses_llm_to_improve(client, db_session, monkeypatch, make_session, make_card):
+def test_auto_correct_endpoint_uses_llm_to_improve(
+    client, db_session, monkeypatch, make_session, make_card
+):
     s = make_session(llm_provider="anthropic")
     c = make_card(s.id, status=CardStatus.REJECTED.value)
     db_session.add(
@@ -189,7 +201,9 @@ def test_auto_correct_endpoint_returns_400_when_no_rejection_history(
 # ---------- POST /batch/approve ----------
 
 
-def test_batch_approve_returns_processed_count(client, db_session, make_session, make_card):
+def test_batch_approve_returns_processed_count(
+    client, db_session, make_session, make_card
+):
     s = make_session()
     ids = [make_card(s.id).id for _ in range(3)]
 

@@ -257,36 +257,35 @@ def test_call_anthropic_does_not_retry_on_auth_error(mock_anthropic_client):
 
 
 @pytest.mark.parametrize(
-    "make_exc, expected_calls, description",
+    "make_exc, expected_calls",
     [
-        (
+        pytest.param(
             lambda: anthropic.RateLimitError(
                 message="rate limit",
                 response=MagicMock(status_code=429),
                 body=None,
             ),
             5,
-            "rate_limit_retries_5x",
+            id="rate_limit_retries_5x",
         ),
-        (
+        pytest.param(
             lambda: anthropic.APIConnectionError(request=MagicMock()),
             5,
-            "connection_retries_5x",
+            id="connection_retries_5x",
         ),
-        (
+        pytest.param(
             lambda: anthropic.AuthenticationError(
                 message="bad key",
                 response=MagicMock(status_code=401),
                 body=None,
             ),
             1,
-            "auth_does_not_retry",
+            id="auth_does_not_retry",
         ),
     ],
-    ids=lambda v: v if isinstance(v, str) else "",
 )
 def test_anthropic_retry_policy_per_exception_type(
-    mock_anthropic_client, make_exc, expected_calls, description
+    mock_anthropic_client, make_exc, expected_calls
 ):
     """The retry policy is a typed allowlist with stop_after_attempt(5).
     Transient errors → 5 calls then reraise. Permanent errors → 1 call then reraise.
@@ -315,6 +314,15 @@ def test_call_anthropic_raises_attribute_error_on_non_text_first_block(
     behaviour as desirable. When/if the production code is hardened to
     skip non-text blocks, update this test to assert success returns the
     second block's text instead.
+
+    Why `spec=[]` as the witness rather than a realistic Anthropic
+    `tool_use` block shape: the production code's failure mode is
+    "AttributeError on `.text`" — that's the same regardless of whether
+    block 0 is a real tool_use block, a refusal block, or any future
+    block type. `spec=[]` is the minimal witness for "block has no text
+    attribute," which is what the failure pivots on. If/when production
+    handles non-text blocks intelligently (e.g., skips them rather than
+    raising), expand this to assert against a tool_use-shaped mock.
     """
     # Block 0 has no `text` attribute (spec=[] disallows arbitrary attr access);
     # block 1 is a normal text block.
