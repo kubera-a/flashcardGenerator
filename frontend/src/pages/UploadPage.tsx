@@ -374,6 +374,7 @@ export default function UploadPage() {
             <input
               type="file"
               accept=".pdf,.zip"
+              aria-label="Upload PDF or ZIP file"
               onChange={handleFileSelect}
               className="file-input"
             />

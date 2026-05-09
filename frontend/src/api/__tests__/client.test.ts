@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import axios, { type AxiosRequestConfig } from 'axios';
 import { sessionsApi, cardsApi } from '../client';
 
 // `vi.mock` factories run before any module-level code, so we use
@@ -14,24 +15,48 @@ const { mockInstance } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('axios', () => ({
-  default: {
-    create: vi.fn(() => mockInstance),
-  },
-}));
+// Use `importActual` so named exports (AxiosError, isAxiosError, ...) survive
+// the mock — only `default.create` is overridden (Finding #13). This is
+// future-proof against client.ts later importing typed-error helpers.
+vi.mock('axios', async () => {
+  const actual = await vi.importActual<typeof import('axios')>('axios');
+  return {
+    ...actual,
+    default: {
+      ...actual.default,
+      create: vi.fn(() => mockInstance),
+    },
+  };
+});
+
+// Capture the args `axios.create` was called with at module load. `mockReset`
+// (set globally in vitest.config) clears mock state before every test, so by
+// the time any `it` runs the recorded call would be gone — beforeAll runs
+// once, before any per-test reset.
+let createCallArgs: AxiosRequestConfig | undefined;
+beforeAll(() => {
+  const calls = vi.mocked(axios.create).mock.calls;
+  createCallArgs = calls[0]?.[0];
+});
+
+// NOTE: Per-describe `mockReset` boilerplate removed (Finding #4) — vitest.config
+// now sets `mockReset: true` and `clearMocks: true` globally.
+
+describe('axios.create configuration', () => {
+  // Finding #3 — close the loop on the `vi.hoisted` setup by asserting the
+  // module-load behaviour we worked so hard to mock.
+  it('creates an axios instance with the API base URL and JSON default header', () => {
+    expect(createCallArgs).toBeDefined();
+    expect(createCallArgs).toEqual(
+      expect.objectContaining({
+        baseURL: expect.stringMatching(/\/api\/v1$/),
+        headers: expect.objectContaining({ 'Content-Type': 'application/json' }),
+      }),
+    );
+  });
+});
 
 describe('sessionsApi', () => {
-  beforeEach(() => {
-    mockInstance.get.mockReset();
-    mockInstance.post.mockReset();
-    mockInstance.patch.mockReset();
-    mockInstance.delete.mockReset();
-  });
-
-  afterEach(() => {
-    vi.clearAllMocks();
-  });
-
   it('list() issues GET /sessions/', async () => {
     mockInstance.get.mockResolvedValueOnce({ data: [] });
 
@@ -92,12 +117,6 @@ describe('sessionsApi', () => {
 });
 
 describe('cardsApi', () => {
-  beforeEach(() => {
-    mockInstance.get.mockReset();
-    mockInstance.patch.mockReset();
-    mockInstance.post.mockReset();
-  });
-
   it('approve(id) issues PATCH /cards/{id}/approve', async () => {
     mockInstance.patch.mockResolvedValueOnce({ data: { id: 4 } });
 
