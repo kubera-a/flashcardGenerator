@@ -326,9 +326,7 @@ class LLMInterface:
         Returns:
             Base64-encoded string of the PDF content
         """
-        pdf_path = Path(pdf_path)
-        with open(pdf_path, "rb") as f:
-            return base64.standard_b64encode(f.read()).decode("utf-8")
+        return base64.standard_b64encode(Path(pdf_path).read_bytes()).decode("utf-8")
 
     @_RETRY_LLM
     def _call_anthropic_with_pdf(
@@ -540,10 +538,7 @@ class LLMInterface:
             ".webp": "image/webp",
         }
         media_type = media_types.get(suffix, "image/png")
-
-        with open(image_path, "rb") as f:
-            data = base64.standard_b64encode(f.read()).decode("utf-8")
-
+        data = base64.standard_b64encode(image_path.read_bytes()).decode("utf-8")
         return data, media_type
 
     @_RETRY_LLM
