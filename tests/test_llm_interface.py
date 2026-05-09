@@ -1,31 +1,30 @@
 """
-Tests for `modules.llm_interface._extract_json_from_response`.
+Tests for `modules.llm_interface`.
 
-The helper is pure string processing — no SDK clients are instantiated,
-no API keys are required, no network calls are made. Tests run in
-milliseconds.
+Two layers:
 
-Lock-in goals:
+  1. Pure-function tests for `_extract_json_from_response` — these are
+     the M2 lock-in tests for the multi-fence bug fix. They do not
+     instantiate `LLMInterface`, do not need API keys, and do not mock
+     anything. Fast and cheap.
 
-  - The bare-load fast path returns the parsed dict for already-JSON input.
-  - The fenced-block path returns the parsed dict for ```json ... ``` input.
-  - The fenced-block path correctly handles **multiple** ``` ``` ``json``
-    fences in one response — this is the bug that the M2 refactor fixes.
-    Old code: `response.split("```json")[1]` silently returned segment 1
-    (the content between the first and second `\\`\\`\\`json` markers),
-    truncating any subsequent content. New code uses a non-greedy regex
-    match that returns the first fenced block correctly.
-  - Surrounding prose ("Here's the JSON: { ... }") still parses via the
-    outermost-brace fallback.
-  - Responses with no JSON raise ``json.JSONDecodeError`` rather than
-    silently returning a wrong result.
+  2. SDK-mocked tests for `LLMInterface` — these construct the class,
+     call `_call_anthropic` / `_call_openai` / `generate_from_pdf` /
+     `generate_structured_from_markdown`, and verify the routing,
+     retry-on-rate-limit, and error-propagation paths. They rely on
+     the `mock_anthropic_client` and `mock_openai_client` fixtures
+     from `tests/conftest.py` to swap the SDK constructors with
+     MagicMocks; no real network call is ever made.
 """
 
 import json
+from unittest.mock import MagicMock
 
+import anthropic
+import openai
 import pytest
 
-from modules.llm_interface import _extract_json_from_response
+from modules.llm_interface import LLMInterface, _extract_json_from_response
 
 
 def test_bare_json_loads_directly():
@@ -135,3 +134,304 @@ def test_nested_objects_parse_correctly():
     assert result["count"] == 2
     assert len(result["cards"]) == 2
     assert result["cards"][0]["front"] == "Q1"
+
+
+# ----------------------------------------------------------------------
+# `LLMInterface` SDK-mocked tests
+# ----------------------------------------------------------------------
+#
+# These tests construct `LLMInterface(provider=...)` and exercise the
+# `_call_*` and `generate_*` methods. Each test uses one of two fixtures
+# from conftest.py:
+#
+#   - `mock_anthropic_client`: replaces `modules.llm_interface.Anthropic`
+#     with a factory that returns a `MagicMock` shaped like the real
+#     Anthropic client. Tests adjust `messages.create.return_value` or
+#     `messages.create.side_effect` as needed.
+#   - `mock_openai_client`: same idea for `modules.llm_interface.openai.OpenAI`.
+#     Tests adjust `chat.completions.create` similarly.
+#
+# The autouse `no_real_sleep` fixture guarantees that tenacity's
+# exponential-backoff waits don't actually fire, so retry-path tests
+# complete in milliseconds.
+
+
+# ---- _call_anthropic ----
+
+
+def test_call_anthropic_happy_path(mock_anthropic_client):
+    """A single successful call returns the response text."""
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text="anthropic response text")]
+    )
+    llm = LLMInterface(provider="anthropic")
+    result = llm._call_anthropic("user prompt", "system prompt")
+    assert result == "anthropic response text"
+    mock_anthropic_client.messages.create.assert_called_once()
+
+
+def test_call_anthropic_retries_on_rate_limit_then_succeeds(mock_anthropic_client):
+    """A `RateLimitError` raised once is retried; the second response succeeds."""
+    mock_anthropic_client.messages.create.side_effect = [
+        anthropic.RateLimitError(
+            message="rate limit",
+            response=MagicMock(status_code=429),
+            body=None,
+        ),
+        MagicMock(content=[MagicMock(text="recovered")]),
+    ]
+    llm = LLMInterface(provider="anthropic")
+    result = llm._call_anthropic("u", "s")
+    assert result == "recovered"
+    assert mock_anthropic_client.messages.create.call_count == 2
+
+
+def test_call_anthropic_retries_on_connection_error(mock_anthropic_client):
+    """`APIConnectionError` is in the retry whitelist; one retry recovers."""
+    mock_anthropic_client.messages.create.side_effect = [
+        anthropic.APIConnectionError(request=MagicMock()),
+        MagicMock(content=[MagicMock(text="ok")]),
+    ]
+    llm = LLMInterface(provider="anthropic")
+    assert llm._call_anthropic("u", "s") == "ok"
+    assert mock_anthropic_client.messages.create.call_count == 2
+
+
+def test_call_anthropic_gives_up_after_5_attempts(mock_anthropic_client):
+    """The retry policy stops at 5 attempts and reraises the underlying error."""
+    mock_anthropic_client.messages.create.side_effect = anthropic.RateLimitError(
+        message="rate limit",
+        response=MagicMock(status_code=429),
+        body=None,
+    )
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(anthropic.RateLimitError):
+        llm._call_anthropic("u", "s")
+    assert mock_anthropic_client.messages.create.call_count == 5
+
+
+def test_call_anthropic_does_not_retry_on_auth_error(mock_anthropic_client):
+    """Auth/permanent errors are NOT in the retry whitelist — they propagate
+    immediately, no retries.
+
+    This is the contract the M2 typed-exception refactor locks in: only
+    transient errors retry. An `AuthenticationError` indicates a misconfigured
+    key and should fail fast, not exhaust 5 attempts and ~30 seconds of jitter.
+    """
+    mock_anthropic_client.messages.create.side_effect = anthropic.AuthenticationError(
+        message="bad key",
+        response=MagicMock(status_code=401),
+        body=None,
+    )
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(anthropic.AuthenticationError):
+        llm._call_anthropic("u", "s")
+    assert mock_anthropic_client.messages.create.call_count == 1
+
+
+# ---- _call_openai ----
+
+
+def test_call_openai_happy_path(mock_openai_client):
+    """A single successful OpenAI call returns the response content."""
+    mock_openai_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="openai response"))]
+    )
+    llm = LLMInterface(provider="openai")
+    result = llm._call_openai("user", "system")
+    assert result == "openai response"
+    mock_openai_client.chat.completions.create.assert_called_once()
+
+
+def test_call_openai_retries_on_rate_limit_then_succeeds(mock_openai_client):
+    """OpenAI `RateLimitError` triggers the same retry policy as Anthropic."""
+    mock_openai_client.chat.completions.create.side_effect = [
+        openai.RateLimitError(
+            message="rate limit",
+            response=MagicMock(status_code=429),
+            body=None,
+        ),
+        MagicMock(choices=[MagicMock(message=MagicMock(content="ok"))]),
+    ]
+    llm = LLMInterface(provider="openai")
+    assert llm._call_openai("u", "s") == "ok"
+    assert mock_openai_client.chat.completions.create.call_count == 2
+
+
+def test_call_openai_gives_up_after_5_attempts(mock_openai_client):
+    """OpenAI 5-attempt-then-raise mirrors the Anthropic policy."""
+    mock_openai_client.chat.completions.create.side_effect = openai.RateLimitError(
+        message="rate limit",
+        response=MagicMock(status_code=429),
+        body=None,
+    )
+    llm = LLMInterface(provider="openai")
+    with pytest.raises(openai.RateLimitError):
+        llm._call_openai("u", "s")
+    assert mock_openai_client.chat.completions.create.call_count == 5
+
+
+# ---- LLMInterface init / dispatch ----
+
+
+def test_init_unsupported_provider_raises():
+    """An unknown provider name raises ValueError immediately, no retry."""
+    with pytest.raises(ValueError, match="Unsupported LLM provider"):
+        LLMInterface(provider="huggingface")
+
+
+def test_supports_native_pdf_only_for_anthropic(
+    mock_anthropic_client, mock_openai_client
+):
+    """Native PDF support is an Anthropic-only capability flag."""
+    assert LLMInterface(provider="anthropic").supports_native_pdf() is True
+    assert LLMInterface(provider="openai").supports_native_pdf() is False
+
+
+def test_generate_completion_dispatches_to_provider(
+    mock_anthropic_client, mock_openai_client
+):
+    """`generate_completion` routes to `_call_anthropic` for Anthropic and
+    `_call_openai` for OpenAI."""
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text="claude")]
+    )
+    mock_openai_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="gpt"))]
+    )
+    assert LLMInterface(provider="anthropic").generate_completion("p") == "claude"
+    assert LLMInterface(provider="openai").generate_completion("p") == "gpt"
+
+
+# ---- generate_from_pdf branch selection ----
+
+
+def test_generate_from_pdf_uses_native_for_anthropic(
+    mock_anthropic_client, tmp_pdf, monkeypatch
+):
+    """Anthropic provider takes the `_call_anthropic_with_pdf` branch — no
+    PDF text extraction happens."""
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text="native pdf result")]
+    )
+
+    # Spy on PDFProcessor to verify it is NOT used on the native branch.
+    extract_called = {"count": 0}
+
+    def _spy(*a, **kw):
+        extract_called["count"] += 1
+        return ([], {})
+
+    monkeypatch.setattr("modules.llm_interface.PDFProcessor.process_pdf", _spy)
+
+    llm = LLMInterface(provider="anthropic")
+    result = llm.generate_from_pdf(tmp_pdf, "summarise")
+    assert result == "native pdf result"
+    assert extract_called["count"] == 0
+    mock_anthropic_client.messages.create.assert_called_once()
+
+
+def test_generate_from_pdf_uses_text_extraction_for_openai(
+    mock_openai_client, tmp_pdf, monkeypatch
+):
+    """OpenAI provider takes the text-extraction fallback branch — PDFProcessor
+    is invoked, and the extracted text is appended to the prompt."""
+    mock_openai_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="extracted result"))]
+    )
+
+    extract_called = {"count": 0, "captured_chunks": ["extracted body text"]}
+
+    def _spy(self, path):
+        extract_called["count"] += 1
+        return (extract_called["captured_chunks"], {"page_count": 1})
+
+    monkeypatch.setattr("modules.llm_interface.PDFProcessor.process_pdf", _spy)
+
+    llm = LLMInterface(provider="openai")
+    result = llm.generate_from_pdf(tmp_pdf, "summarise")
+    assert result == "extracted result"
+    assert extract_called["count"] == 1
+
+    # Verify the extracted content reached the API call's user message.
+    call_kwargs = mock_openai_client.chat.completions.create.call_args.kwargs
+    user_msg = next(m for m in call_kwargs["messages"] if m["role"] == "user")
+    assert "extracted body text" in user_msg["content"]
+
+
+# ---- generate_structured_from_markdown ----
+
+
+def test_generate_structured_from_markdown_rejects_non_anthropic(mock_openai_client):
+    """The markdown+images path requires multimodal support — only Anthropic
+    qualifies, so OpenAI must raise."""
+    llm = LLMInterface(provider="openai")
+    with pytest.raises(ValueError, match="Image support requires Anthropic"):
+        llm.generate_structured_from_markdown(
+            markdown_content="# title",
+            images=[],
+            prompt="extract",
+            output_format={"cards": "list"},
+        )
+
+
+def test_generate_structured_from_markdown_with_images(mock_anthropic_client, tmp_path):
+    """Happy path: markdown content + image list → SDK call carrying the
+    encoded images, returning parsed JSON."""
+    # Create a tiny image file the encoder will read.
+    img = tmp_path / "diagram.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text='{"cards": [{"front": "Q", "back": "A"}]}')]
+    )
+
+    llm = LLMInterface(provider="anthropic")
+    result = llm.generate_structured_from_markdown(
+        markdown_content="# Topic\n\nSome content",
+        images=[img],
+        prompt="generate cards",
+        output_format={"cards": "list"},
+    )
+    assert result == {"cards": [{"front": "Q", "back": "A"}]}
+    mock_anthropic_client.messages.create.assert_called_once()
+
+    # Verify the call carried both text and image content blocks.
+    call_kwargs = mock_anthropic_client.messages.create.call_args.kwargs
+    content_blocks = call_kwargs["messages"][0]["content"]
+    block_types = [b["type"] for b in content_blocks]
+    assert "image" in block_types
+    assert "text" in block_types
+
+
+# ---- generate_structured_output JSON-retry loop ----
+
+
+def test_generate_structured_output_retries_on_bad_json(mock_anthropic_client):
+    """The JSON-prompt-retry loop kicks in when the first response fails
+    `json.JSONDecodeError`; second attempt succeeds."""
+    mock_anthropic_client.messages.create.side_effect = [
+        MagicMock(content=[MagicMock(text="not json at all")]),
+        MagicMock(content=[MagicMock(text='{"key": "value"}')]),
+    ]
+    llm = LLMInterface(provider="anthropic")
+    result = llm.generate_structured_output(
+        prompt="give json", output_format={"key": "string"}
+    )
+    assert result == {"key": "value"}
+    assert mock_anthropic_client.messages.create.call_count == 2
+
+
+def test_generate_structured_output_gives_up_after_3_json_failures(
+    mock_anthropic_client,
+):
+    """After 3 JSON-decode failures, the wrapper reraises `JSONDecodeError`."""
+    mock_anthropic_client.messages.create.return_value = MagicMock(
+        content=[MagicMock(text="never valid json")]
+    )
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(json.JSONDecodeError):
+        llm.generate_structured_output(
+            prompt="give json", output_format={"key": "string"}
+        )
+    assert mock_anthropic_client.messages.create.call_count == 3

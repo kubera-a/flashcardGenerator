@@ -185,15 +185,15 @@ def mock_openai_client(monkeypatch):
 def tmp_pdf(tmp_path):
     """Build a real, minimal PDF on disk and return its path.
 
-    `pypdf.PdfWriter().write(...)` of an empty writer produces a PDF that
-    `PyPDF2.PdfReader` can parse but reports 0 pages — useless for tests that
-    iterate pages. So we add one blank Letter-size page. Real bytes, real PDF
-    structure, no network, no fixtures-folder file to keep in sync.
+    Uses `PyPDF2.PdfWriter.add_blank_page` (the same library `pdf_service.py`
+    and `pdf_processor.py` already depend on, so no new dep needed). One blank
+    Letter-size page is enough for any test that iterates `reader.pages` once;
+    tests that need more pages can build their own PDF using the same pattern.
     """
-    from pypdf import PageObject, PdfWriter
+    from PyPDF2 import PdfWriter
 
     writer = PdfWriter()
-    writer.add_page(PageObject.create_blank_page(width=612, height=792))
+    writer.add_blank_page(width=612, height=792)
     pdf_path = tmp_path / "sample.pdf"
     with pdf_path.open("wb") as f:
         writer.write(f)
