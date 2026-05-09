@@ -39,10 +39,12 @@ filterwarnings = [
     # PyPDF2 module is deprecated upstream but still imported by pdf_processor.py;
     # tests that import the module would otherwise emit a noisy warning every run.
     "ignore::DeprecationWarning:PyPDF2",
-    # SQLAlchemy 2.x: datetime.utcnow() is deprecated in favour of timezone-aware
-    # datetime.now(UTC). The codebase still uses utcnow(); migrating it is out of
-    # M5's scope. Suppressing the warning so test output stays signal-only.
-    "ignore::DeprecationWarning:.*utcnow.*",
+    # Python 3.12+: datetime.utcnow() is deprecated in favour of timezone-aware
+    # datetime.now(UTC). The codebase still uses utcnow() in services and
+    # models; migrating it is out of M5's scope (separate ticket). The
+    # `default` action filter ignores by message regex, not module — match
+    # the warning's message text instead.
+    "ignore:datetime.datetime.utcnow.* is deprecated:DeprecationWarning",
 ]
 
 [tool.coverage.run]
