@@ -19,17 +19,15 @@ function NavLink({ to, children }: { to: string; children: React.ReactNode }) {
   );
 }
 
-// Cycle 1 Finding #8 — `key={location.pathname}` forces the ErrorBoundary to
-// remount when the user navigates, which clears the captured error. Without
-// this, hitting a render error on `/review/5` and then typing `/` in the URL
-// bar leaves the user stuck on the fallback because the boundary's state is
-// still set. The outer ErrorBoundary in main.tsx remains as a last-resort
-// safety net for errors thrown above the router (e.g., during provider setup).
-function RouteAwareBoundary({ children }: { children: React.ReactNode }) {
-  const location = useLocation();
-  return <ErrorBoundary key={location.pathname}>{children}</ErrorBoundary>;
-}
-
+// Cycle 2 Finding #1 — per-route ErrorBoundary placement. The previous
+// `RouteAwareBoundary` wrapper used `key={location.pathname}` around <Routes>,
+// which unmounted the entire route tree on every URL change — including
+// same-route param changes (`/review/1` → `/review/2`), which used to keep
+// <ReviewPage> mounted with new params. Per-route boundaries restore that
+// behavior: same route → same element instance → React reconciles props;
+// different route → React Router unmounts the old element (and its boundary)
+// naturally. The outer ErrorBoundary in main.tsx is the last-resort safety
+// net for errors thrown above the router.
 function Layout() {
   return (
     <div className="app-container">
@@ -44,14 +42,24 @@ function Layout() {
         </div>
       </nav>
       <main className="main-content">
-        <RouteAwareBoundary>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/upload" element={<UploadPage />} />
-            <Route path="/review/:sessionId" element={<ReviewPage />} />
-            <Route path="/prompts" element={<PromptsPage />} />
-          </Routes>
-        </RouteAwareBoundary>
+        <Routes>
+          <Route
+            path="/"
+            element={<ErrorBoundary><HomePage /></ErrorBoundary>}
+          />
+          <Route
+            path="/upload"
+            element={<ErrorBoundary><UploadPage /></ErrorBoundary>}
+          />
+          <Route
+            path="/review/:sessionId"
+            element={<ErrorBoundary><ReviewPage /></ErrorBoundary>}
+          />
+          <Route
+            path="/prompts"
+            element={<ErrorBoundary><PromptsPage /></ErrorBoundary>}
+          />
+        </Routes>
       </main>
     </div>
   );
