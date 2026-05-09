@@ -39,6 +39,10 @@ filterwarnings = [
     # PyPDF2 module is deprecated upstream but still imported by pdf_processor.py;
     # tests that import the module would otherwise emit a noisy warning every run.
     "ignore::DeprecationWarning:PyPDF2",
+    # SwigPyObject / SwigPyPacked / swigvarlink emit a "no __module__ attribute"
+    # warning under Python 3.12; these come from a transitive C-extension dep
+    # (likely poppler/pdf2image bindings). Out of our control; ignore the noise.
+    "ignore::DeprecationWarning:importlib._bootstrap",
     # Python 3.12+: datetime.utcnow() is deprecated in favour of timezone-aware
     # datetime.now(UTC). The codebase still uses utcnow() in services and
     # models; migrating it is out of M5's scope (separate ticket). The

@@ -44,12 +44,25 @@ def db_engine():
     on teardown drops it. We import the model module here (not at top of
     file) so test collection doesn't fail if the import chain pulls in
     something heavy.
+
+    Why `StaticPool` + `check_same_thread=False`: a `sqlite:///:memory:`
+    URL gives each new connection its own private database. When the
+    FastAPI `TestClient` runs in a worker thread and creates a fresh
+    connection from the pool, that connection sees an empty DB —
+    "no such table: sessions" even though the fixture *did* create
+    the schema (on a different connection). `StaticPool` pins a single
+    connection so every checkout returns the same one, and
+    `check_same_thread=False` lets that one connection cross thread
+    boundaries.
     """
+    from sqlalchemy.pool import StaticPool
+
     from backend.db.models import Base
 
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
     yield engine
