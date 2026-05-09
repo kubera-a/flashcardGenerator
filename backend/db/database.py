@@ -40,7 +40,11 @@ def run_migrations() -> None:
     """Run database migrations for schema updates."""
     with engine.connect() as conn:
         # Check if sessions table exists first
-        result = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'"))
+        result = conn.execute(
+            text(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'"
+            )
+        )
         if result.fetchone():
             # Check if source_type column exists in sessions table
             result = conn.execute(text("PRAGMA table_info(sessions)"))
@@ -48,21 +52,32 @@ def run_migrations() -> None:
 
             if "source_type" not in columns:
                 logger.info("Adding source_type column to sessions table")
-                conn.execute(text("ALTER TABLE sessions ADD COLUMN source_type VARCHAR(50) DEFAULT 'pdf'"))
+                conn.execute(
+                    text(
+                        "ALTER TABLE sessions ADD COLUMN source_type VARCHAR(50) DEFAULT 'pdf'"
+                    )
+                )
                 conn.commit()
                 logger.info("Migration complete: source_type column added")
 
             if "display_name" not in columns:
                 logger.info("Adding display_name column to sessions table")
-                conn.execute(text("ALTER TABLE sessions ADD COLUMN display_name VARCHAR(255)"))
+                conn.execute(
+                    text("ALTER TABLE sessions ADD COLUMN display_name VARCHAR(255)")
+                )
                 conn.commit()
                 logger.info("Migration complete: display_name column added")
 
         # Check if card_images table exists
-        result = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='card_images'"))
+        result = conn.execute(
+            text(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='card_images'"
+            )
+        )
         if not result.fetchone():
             logger.info("Creating card_images table")
-            conn.execute(text("""
+            conn.execute(
+                text("""
                 CREATE TABLE card_images (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     card_id INTEGER NOT NULL,
@@ -75,7 +90,8 @@ def run_migrations() -> None:
                     FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE,
                     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
                 )
-            """))
+            """)
+            )
             conn.commit()
             logger.info("Migration complete: card_images table created")
 
@@ -83,6 +99,7 @@ def run_migrations() -> None:
 def init_db() -> None:
     """Initialize the database by creating all tables."""
     from backend.db.models import Base
+
     Base.metadata.create_all(bind=engine)
 
     # Enable WAL mode for concurrent read/write access
