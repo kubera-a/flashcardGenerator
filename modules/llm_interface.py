@@ -26,6 +26,8 @@ from config.settings import (
     ANTHROPIC_API_KEY,
     DEFAULT_LLM_PROVIDER,
     LLM_CONFIG,
+    LLM_CONNECT_TIMEOUT_SECONDS,
+    LLM_REQUEST_TIMEOUT_SECONDS,
     OPENAI_API_KEY,
 )
 from modules.pdf_processor import PDFProcessor
@@ -190,13 +192,13 @@ class LLMInterface:
         """
         params = {**self.config, **kwargs}
         response = self.client.chat.completions.create(
-            model=params.get("model", "gpt-4"),
+            model=params["model"],
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
-            temperature=params.get("temperature", 0.3),
-            max_tokens=params.get("max_tokens", 1000),
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
         )
         return response.choices[0].message.content
 
@@ -219,12 +221,14 @@ class LLMInterface:
         """
         params = {**self.config, **kwargs}
         response = self.client.messages.create(
-            model=params.get("model", "claude-3-opus-20240229"),
+            model=params["model"],
             system=system_prompt,
             messages=[{"role": "user", "content": prompt}],
-            temperature=params.get("temperature", 0.3),
-            max_tokens=params.get("max_tokens", 1000),
-            timeout=httpx.Timeout(600.0, connect=5.0),
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
+            timeout=httpx.Timeout(
+                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
+            ),
         )
         return response.content[0].text
 
@@ -387,12 +391,14 @@ class LLMInterface:
         )
 
         response = self.client.messages.create(
-            model=params.get("model", "claude-sonnet-4-5-20250514"),
+            model=params["model"],
             system=system_prompt,
             messages=[{"role": "user", "content": content}],
-            temperature=params.get("temperature", 0.3),
-            max_tokens=params.get("max_tokens", 4096),
-            timeout=httpx.Timeout(600.0, connect=5.0),
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
+            timeout=httpx.Timeout(
+                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
+            ),
         )
         return response.content[0].text
 
@@ -588,12 +594,14 @@ class LLMInterface:
         )
 
         response = self.client.messages.create(
-            model=params.get("model", "claude-sonnet-4-5-20250514"),
+            model=params["model"],
             system=system_prompt,
             messages=[{"role": "user", "content": content}],
-            temperature=params.get("temperature", 0.3),
-            max_tokens=params.get("max_tokens", 4096),
-            timeout=httpx.Timeout(600.0, connect=5.0),
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
+            timeout=httpx.Timeout(
+                LLM_REQUEST_TIMEOUT_SECONDS, connect=LLM_CONNECT_TIMEOUT_SECONDS
+            ),
         )
         return response.content[0].text
 
