@@ -1,11 +1,14 @@
 """Database configuration and session management."""
 
+import logging
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import DATA_DIR
+
+logger = logging.getLogger(__name__)
 
 # Database path
 DATABASE_URL = f"sqlite:///{DATA_DIR / 'flashcards.db'}"
@@ -44,21 +47,21 @@ def run_migrations() -> None:
             columns = [row[1] for row in result.fetchall()]
 
             if "source_type" not in columns:
-                print("Adding source_type column to sessions table...")
+                logger.info("Adding source_type column to sessions table")
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN source_type VARCHAR(50) DEFAULT 'pdf'"))
                 conn.commit()
-                print("Migration complete: source_type column added")
+                logger.info("Migration complete: source_type column added")
 
             if "display_name" not in columns:
-                print("Adding display_name column to sessions table...")
+                logger.info("Adding display_name column to sessions table")
                 conn.execute(text("ALTER TABLE sessions ADD COLUMN display_name VARCHAR(255)"))
                 conn.commit()
-                print("Migration complete: display_name column added")
+                logger.info("Migration complete: display_name column added")
 
         # Check if card_images table exists
         result = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='card_images'"))
         if not result.fetchone():
-            print("Creating card_images table...")
+            logger.info("Creating card_images table")
             conn.execute(text("""
                 CREATE TABLE card_images (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +77,7 @@ def run_migrations() -> None:
                 )
             """))
             conn.commit()
-            print("Migration complete: card_images table created")
+            logger.info("Migration complete: card_images table created")
 
 
 def init_db() -> None:
