@@ -15,6 +15,14 @@ interface Props {
   onAutoCorrect: (id: number) => void;
 }
 
+// Cycle 1 Finding #5 — single FSM state instead of parallel `isEditing` /
+// `isRejecting` booleans. The booleans technically allowed the impossible
+// `isEditing && isRejecting` combination; with `mode`, the type system rules
+// it out at the source.
+type CardMode = 'view' | 'editing' | 'rejecting';
+
+const DEFAULT_REJECT_TYPE: RejectionType = 'unclear';
+
 function statusColor(status: string): string {
   switch (status) {
     case 'approved': return '#10b981';
@@ -25,24 +33,60 @@ function statusColor(status: string): string {
 }
 
 export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAutoCorrect }: Props) {
-  const [isEditing, setIsEditing] = useState(false);
-  const [isRejecting, setIsRejecting] = useState(false);
+  const [mode, setMode] = useState<CardMode>('view');
   const [editFront, setEditFront] = useState(card.front);
   const [editBack, setEditBack] = useState(card.back);
   const [rejectReason, setRejectReason] = useState('');
-  const [rejectType, setRejectType] = useState<RejectionType>('unclear');
+  const [rejectType, setRejectType] = useState<RejectionType>(DEFAULT_REJECT_TYPE);
+
+  // Cycle 1 Finding #6 — re-sync draft state to the latest prop when the card
+  // changes underneath (e.g., after an auto-correct mutation invalidates the
+  // cards query). Only sync while in `view` mode so we never clobber an
+  // in-progress edit. The `key={card.id}` on `<CardEditor>` already protects
+  // against switching to a different card; this guards the same-id-new-content
+  // case.
+  //
+  // Use the React-recommended "store previous prop + reset during render"
+  // pattern instead of `useEffect`: the lint rule
+  // `react-hooks/set-state-in-effect` flags effect-driven derived state because
+  // it triggers a cascading render. Updating state during render with a guard
+  // is the supported way to derive state from props.
+  // https://react.dev/reference/react/useState#storing-information-from-previous-renders
+  const [prevCardKey, setPrevCardKey] = useState(`${card.front}\0${card.back}`);
+  const currentCardKey = `${card.front}\0${card.back}`;
+  if (mode === 'view' && prevCardKey !== currentCardKey) {
+    setPrevCardKey(currentCardKey);
+    setEditFront(card.front);
+    setEditBack(card.back);
+  }
 
   const handleSaveEdit = () => {
     onEdit(card.id, editFront, editBack);
-    setIsEditing(false);
+    setMode('view');
+  };
+
+  // Cycle 1 Finding #6 — Cancel resets drafts to current card values so the
+  // next Edit click sees fresh content, not the previous (cancelled) draft.
+  const handleCancelEdit = () => {
+    setEditFront(card.front);
+    setEditBack(card.back);
+    setMode('view');
   };
 
   const handleReject = () => {
     if (rejectReason.trim()) {
       onReject(card.id, rejectReason, rejectType);
-      setIsRejecting(false);
       setRejectReason('');
+      setRejectType(DEFAULT_REJECT_TYPE);
+      setMode('view');
     }
+  };
+
+  // Cycle 1 Finding #6 — symmetric reset for the rejection cancel path.
+  const handleCancelReject = () => {
+    setRejectReason('');
+    setRejectType(DEFAULT_REJECT_TYPE);
+    setMode('view');
   };
 
   return (
@@ -51,7 +95,7 @@ export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAut
         {card.status}
       </div>
 
-      {isEditing ? (
+      {mode === 'editing' ? (
         <div className="card-edit-form">
           <label>
             Question:
@@ -63,10 +107,10 @@ export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAut
           </label>
           <div className="edit-actions">
             <button className="btn btn-primary" onClick={handleSaveEdit}>Save</button>
-            <button className="btn btn-secondary" onClick={() => setIsEditing(false)}>Cancel</button>
+            <button className="btn btn-secondary" onClick={handleCancelEdit}>Cancel</button>
           </div>
         </div>
-      ) : isRejecting ? (
+      ) : mode === 'rejecting' ? (
         <div className="card-reject-form">
           <label>
             Rejection Type:
@@ -91,7 +135,7 @@ export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAut
             <button className="btn btn-danger" onClick={handleReject} disabled={!rejectReason.trim()}>
               Reject
             </button>
-            <button className="btn btn-secondary" onClick={() => setIsRejecting(false)}>Cancel</button>
+            <button className="btn btn-secondary" onClick={handleCancelReject}>Cancel</button>
           </div>
         </div>
       ) : (
@@ -110,21 +154,21 @@ export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAut
             {card.status === 'pending' && (
               <>
                 <button className="btn btn-success" onClick={() => onApprove(card.id)}>Approve</button>
-                <button className="btn btn-danger" onClick={() => setIsRejecting(true)}>Reject</button>
-                <button className="btn btn-secondary" onClick={() => setIsEditing(true)}>Edit</button>
+                <button className="btn btn-danger" onClick={() => setMode('rejecting')}>Reject</button>
+                <button className="btn btn-secondary" onClick={() => setMode('editing')}>Edit</button>
               </>
             )}
             {card.status === 'rejected' && (
               <>
                 <button className="btn btn-success" onClick={() => onApprove(card.id)}>Approve</button>
                 <button className="btn btn-primary" onClick={() => onAutoCorrect(card.id)}>Auto-Correct</button>
-                <button className="btn btn-secondary" onClick={() => setIsEditing(true)}>Edit Manually</button>
+                <button className="btn btn-secondary" onClick={() => setMode('editing')}>Edit Manually</button>
               </>
             )}
             {(card.status === 'approved' || card.status === 'edited') && (
               <>
-                <button className="btn btn-danger" onClick={() => setIsRejecting(true)}>Reject</button>
-                <button className="btn btn-secondary" onClick={() => setIsEditing(true)}>Edit</button>
+                <button className="btn btn-danger" onClick={() => setMode('rejecting')}>Reject</button>
+                <button className="btn btn-secondary" onClick={() => setMode('editing')}>Edit</button>
               </>
             )}
           </div>

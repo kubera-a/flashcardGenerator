@@ -37,20 +37,31 @@ export class ErrorBoundary extends Component<Props, State> {
       if (this.props.fallback) {
         return this.props.fallback(error, this.reset);
       }
+      // Two recovery paths (Cycle 1 Finding #2):
+      //   "Try again" — soft recover; re-mounts children. Best for transient
+      //   render errors (stale prop, mid-flight cache invalidation).
+      //   "Reload page" — hard escape hatch when in-memory state is wedged.
+      // Default to soft so users don't lose react-query cache / form drafts.
       return (
         <div role="alert" className="error-boundary-fallback">
           <h2>Something went wrong</h2>
           <p className="error-boundary-fallback__message">{error.message}</p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => {
-              this.reset();
-              window.location.reload();
-            }}
-          >
-            Reload page
-          </button>
+          <div className="error-boundary-fallback__actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={this.reset}
+            >
+              Try again
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => window.location.reload()}
+            >
+              Reload page
+            </button>
+          </div>
         </div>
       );
     }

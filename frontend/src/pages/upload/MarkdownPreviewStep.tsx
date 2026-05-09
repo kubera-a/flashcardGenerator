@@ -1,4 +1,5 @@
 import type { MarkdownPreviewResponse } from '../../types';
+import { ErrorBanner } from '../../components/ErrorBanner';
 
 interface Props {
   markdownPreview: MarkdownPreviewResponse;
@@ -68,9 +69,11 @@ export function MarkdownPreviewStep({
       </div>
 
       {isError && (
-        <div className="error-message">
-          Error starting generation: {String(errorMessage)}
-        </div>
+        // Cycle 1 Finding #1 — same banner-unification fix as PdfPreviewStep.
+        <ErrorBanner
+          message={`Error starting generation: ${String(errorMessage)}`}
+          variant="error"
+        />
       )}
     </div>
   );

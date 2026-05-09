@@ -1,4 +1,5 @@
 import type { PDFPreviewResponse, PDFPageThumbnail } from '../../types';
+import { ErrorBanner } from '../../components/ErrorBanner';
 
 interface Props {
   pdfPreview: PDFPreviewResponse;
@@ -114,9 +115,12 @@ export function PdfPreviewStep({
       </div>
 
       {isError && (
-        <div className="error-message">
-          Error starting generation: {String(errorMessage)}
-        </div>
+        // Cycle 1 Finding #1 — replace legacy `error-message` div with the
+        // shared `ErrorBanner` for consistent role=alert + variant styling.
+        <ErrorBanner
+          message={`Error starting generation: ${String(errorMessage)}`}
+          variant="error"
+        />
       )}
     </div>
   );

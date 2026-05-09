@@ -74,13 +74,18 @@ export function ReviewHeader({
               if (trimmed && trimmed !== (session.display_name || session.filename)) {
                 onRename(session.id, trimmed);
               }
+              // Cycle 1 Finding #10 — reset renameValue on blur for symmetry
+              // with the Escape path. Otherwise stale draft text persists into
+              // the next rename attempt (rare but reachable; harmless because
+              // the pencil click re-seeds, but the asymmetry is a footgun).
+              setRenameValue('');
               setIsRenamingSession(false);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 (e.target as HTMLInputElement).blur();
               } else if (e.key === 'Escape') {
-                setRenameValue(session.display_name || session.filename);
+                setRenameValue('');
                 setIsRenamingSession(false);
               }
             }}

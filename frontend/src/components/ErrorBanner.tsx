@@ -18,9 +18,15 @@ interface Props {
 
 export function ErrorBanner({ message, variant = 'error', onDismiss }: Props) {
   if (!message) return null;
+  // Cycle 1 Finding #3 — explicit `aria-live` and `aria-atomic` belt-and-braces
+  // the implicit values from `role`. Some screen-reader / browser combos honor
+  // one but not the other; `aria-atomic="true"` ensures the *full* message is
+  // re-announced when `message` changes (not just the diff).
   return (
     <div
       role={variant === 'error' ? 'alert' : 'status'}
+      aria-live={variant === 'error' ? 'assertive' : 'polite'}
+      aria-atomic="true"
       className={`error-banner error-banner--${variant}`}
     >
       <span className="error-banner__message">{message}</span>
