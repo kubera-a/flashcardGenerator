@@ -295,7 +295,7 @@ class LLMInterface:
 
             except json.JSONDecodeError as e:
                 logger.warning(
-                    f"Failed to parse JSON response (attempt {attempt+1}/{max_retries}): {e}"
+                    f"Failed to parse JSON response (attempt {attempt + 1}/{max_retries}): {e}"
                 )
 
                 if attempt == max_retries - 1:
@@ -510,7 +510,7 @@ class LLMInterface:
 
             except json.JSONDecodeError as e:
                 logger.warning(
-                    f"Failed to parse JSON from PDF response (attempt {attempt+1}/{max_retries}): {e}"
+                    f"Failed to parse JSON from PDF response (attempt {attempt + 1}/{max_retries}): {e}"
                 )
 
                 if attempt == max_retries - 1:
