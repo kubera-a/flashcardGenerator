@@ -416,13 +416,13 @@ Bring the flashcardGenerator codebase to a maintainable, well-tested, well-docum
 
 | Milestone | Status | Notes |
 |-----------|--------|-------|
-| 1. Architectural documentation | Not started | Documentation-first by design |
-| 2. LLM interface refactor | Not started | Depends on M1 architectural map |
-| 3. Config centralization | Not started | Depends on M2's deduped surface |
-| 4. CLI consolidation + logging | Not started | Independent; placed after M3 to absorb any new helpers |
-| 5. Backend test coverage | Not started | Depends on M2/M3/M4 stable surfaces |
-| 6. Frontend test scaffolding | Not started | Independent of M5 but easier after M5 patterns established |
-| 7. Frontend polish | Not started | Depends on M6 tests |
+| 1. Architectural documentation | Complete (`a6cb0d5`) | ARCHITECTURE/FLOW/ADRs/Mermaid diagrams |
+| 2. LLM interface refactor | Complete (`ff5d96d`) | tenacity retries + JSON helper + typed exceptions |
+| 3. Config centralization | Complete (`1f21579`) | model/CORS/timeout via `config/settings.py` |
+| 4. CLI consolidation + logging | Complete (`41ebb81`) | CLI cleanup + structured logging |
+| 5. Backend test coverage | Complete (`3c853d7`) | 137 passing + 1 xfail, 77.2% backend coverage |
+| 6. Frontend test scaffolding | Complete (`17891b9`) | vitest + RTL scaffolding, 17 frontend tests |
+| 7. Frontend polish | Complete (`080f180`) | ReviewPage 604→260, ErrorBoundary, ErrorBanner |
 
 ## Revision Log
 
