@@ -42,7 +42,20 @@ def test_init_requires_known_provider():
 
 
 def test_init_constructs_openai_client(monkeypatch):
-    """Constructor builds an OpenAI client; respects the timeout from settings."""
+    """Constructor builds an OpenAI client; respects the timeout from settings.
+
+    R4 (#P2) — pin the exact `httpx.Timeout` values so a future settings
+    drift surfaces here rather than silently widening the timeout in
+    production. The interface declares `_EMBED_TIMEOUT = httpx.Timeout(
+    EMBEDDING_REQUEST_TIMEOUT_SECONDS, connect=EMBEDDING_CONNECT_TIMEOUT_SECONDS)`
+    and passes it to `openai.OpenAI(timeout=...)`. This test confirms
+    both the kwarg presence AND the values match the config module.
+    """
+    from config.settings import (
+        EMBEDDING_CONNECT_TIMEOUT_SECONDS,
+        EMBEDDING_REQUEST_TIMEOUT_SECONDS,
+    )
+
     captured_kwargs: dict = {}
 
     def _fake_openai(**kwargs):
@@ -54,6 +67,14 @@ def test_init_constructs_openai_client(monkeypatch):
     assert captured_kwargs["api_key"] == "test-openai-key"
     # timeout is an httpx.Timeout instance, not a number
     assert "timeout" in captured_kwargs
+    timeout = captured_kwargs["timeout"]
+    assert isinstance(timeout, httpx.Timeout)
+    # `httpx.Timeout`'s repr exposes per-component values; we read them
+    # via attribute access. The four-pool model means `read` is the
+    # request-timeout dimension when `httpx.Timeout(N, connect=C)` is
+    # the constructor form used by `EmbeddingInterface`.
+    assert timeout.read == EMBEDDING_REQUEST_TIMEOUT_SECONDS
+    assert timeout.connect == EMBEDDING_CONNECT_TIMEOUT_SECONDS
 
 
 def test_embed_empty_list_returns_empty_no_api_call(monkeypatch):

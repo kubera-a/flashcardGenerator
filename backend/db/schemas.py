@@ -476,6 +476,53 @@ class RAGAnswer(BaseModel):
     citations: list[Citation]
 
 
+class RelatedPapersRequest(BaseModel):
+    """Body for ``POST /api/v1/papers/related`` (R4).
+
+    The product surface is per-card: the frontend posts
+    ``query = card.front + "\\n" + card.back`` and renders the top-3
+    related papers. ``top_k`` is optional; defaults to 3 server-side
+    (route handler resolves the default, mirroring ``RAGQueryRequest``).
+    The cap is the same [1, 20] window as the RAG-query endpoint.
+    """
+
+    query: str
+    top_k: int | None = None
+
+
+class RelatedPaperItem(BaseModel):
+    """One row in the related-papers response.
+
+    `score` is the aggregated similarity (sum of `1/(1+distance)` across
+    every retrieved chunk from this paper) — higher is closer. The UI
+    treats it as an opaque ordering signal; humans see "rank 1, 2, 3".
+
+    `best_chunk_id` + `snippet` identify the passage the UI shows in the
+    related-paper card. `page_start` is nullable for the same reason
+    Citation.page is (R1's chunks don't yet carry page boundaries —
+    flagged in v1.5 production-deltas).
+    """
+
+    paper_id: int
+    title: str
+    authors: str | None = None
+    year: int | None = None
+    score: float
+    best_chunk_id: int
+    page_start: int | None = None
+    snippet: str
+
+
+class RelatedPapersResponse(BaseModel):
+    """Envelope for ``POST /api/v1/papers/related``.
+
+    Envelope (not bare list) so future fields (telemetry, query echo,
+    embedding-version pin) can land without breaking clients.
+    """
+
+    items: list[RelatedPaperItem]
+
+
 class RAGChunkWithScore(BaseModel):
     """Internal: one retrieved chunk plus its KNN distance.
 

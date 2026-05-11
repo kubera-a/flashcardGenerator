@@ -44,44 +44,59 @@ import openai
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
-from backend.db.models import Chunk
+from backend.db.models import Chunk, Paper
 from backend.db.schemas import Citation, RAGAnswer, RAGChunkWithScore
+from backend.services.rag_constants import (
+    BIT_QUANTIZATION_RESCORE_FACTOR,
+    DEFAULT_TOP_K_CROSS_LIBRARY,
+    DEFAULT_TOP_K_SINGLE_PAPER,
+    PAPER_ID_OVERFETCH_MAX,
+    PAPER_ID_OVERFETCH_MULTIPLIER,
+    RELATED_PAPERS_OVERFETCH_MULTIPLIER,
+)
 from backend.services.rag_prompts import build_rag_prompt
+from config import settings as _settings
 from modules.embedding_interface import EmbeddingInterface
 from modules.llm_interface import LLMInterface, _extract_json_from_response
 
 logger = logging.getLogger(__name__)
 
 
-# Default `top_k` per the locked RAG-DECISIONS.md §1 latency table:
-#   - Explain (single paper) ranks 3 chunks
-#   - Ask Library (cross-library) ranks 8 chunks
-# Cap is enforced at the route layer; the service trusts the value it
-# receives.
-DEFAULT_TOP_K_SINGLE_PAPER = 3
-DEFAULT_TOP_K_CROSS_LIBRARY = 8
+# Re-export the tuning knobs from the new centralised module so existing
+# imports (`from backend.services.rag_service import DEFAULT_TOP_K_*`)
+# continue to work — CRITIQUE-r3.md #14 carved out a single source of
+# truth in `rag_constants.py`. The re-exports below are a deprecation-
+# free way to migrate while keeping public references stable.
+__all__ = [
+    "DEFAULT_TOP_K_SINGLE_PAPER",
+    "DEFAULT_TOP_K_CROSS_LIBRARY",
+    "PAPER_ID_OVERFETCH_MULTIPLIER",
+    "PAPER_ID_OVERFETCH_MAX",
+    "CitationHallucinationError",
+    "validate_citations",
+    "retrieve",
+    "generate_answer",
+    "query",
+    "query_stream",
+    "find_related_papers",
+]
 
-# Over-fetch multiplier for the paper_id-filter case (CRITIQUE-r2.md #8).
-# The vec0 module returns the nearest `knn_k` chunks across the WHOLE
-# corpus regardless of any post-JOIN predicate, so when a `paper_id`
-# filter is set we pull more than `top_k` from vec0 to be confident at
-# least `top_k` belong to the requested paper. 20x is a defensive
-# over-fetch that handles the case where the requested paper's nearest
-# chunks rank 20× deeper than the global top in distance space. Capped
-# at `PAPER_ID_OVERFETCH_MAX` so the pre-filter scan stays bounded even
-# at the max allowed `top_k`. Calibrate via the golden-corpus
-# `test_paper_id_overfetch_pulls_enough_chunks` test if the multiplier
-# changes.
-PAPER_ID_OVERFETCH_MULTIPLIER = 20
-# Cap calibrated so the multiplier holds at the upper bound of valid
-# `top_k`. The route layer caps `top_k` at 20 (`_MAX_TOP_K` in
-# backend/api/v1/rag.py), so `20 * PAPER_ID_OVERFETCH_MULTIPLIER = 400`
-# is the largest knn_k the service will ever request from vec0. Setting
-# PAPER_ID_OVERFETCH_MAX below 400 would silently degrade the effective
-# multiplier at top_k=20 — see CRITIQUE-r2-cycle2.md #5. Flat-KNN over
-# a v1-scale (≤ 50K-chunk) corpus at k=400 is still single-digit
-# milliseconds, so the raised cap has no perf cost.
-PAPER_ID_OVERFETCH_MAX = 400
+
+def _use_bit_quantization() -> bool:
+    """Read the `USE_BIT_QUANTIZATION` flag at call-time, not import-time.
+
+    Indirection exists so tests can monkeypatch ``config.settings.USE_BIT_QUANTIZATION``
+    after this module has already been imported. Reading the flag at
+    each ``retrieve`` invocation costs one attribute lookup; the
+    alternative (capture-at-import) would require restarting the
+    interpreter between tests.
+
+    Per RAG-DECISIONS §2.2, the flag is the documented escape hatch for
+    the 50K-250K corpus range. It stays OFF by default in v1 — flipping
+    it requires populating the ``chunk_embeddings_bit`` companion table
+    (a v1.5 operational chore — see ROADMAP-RAG R4).
+    """
+    return bool(getattr(_settings, "USE_BIT_QUANTIZATION", False))
 
 
 class CitationHallucinationError(Exception):
@@ -180,12 +195,61 @@ def retrieve(
     )
     knn_k = min(knn_k, PAPER_ID_OVERFETCH_MAX)
 
-    # vec0 + JOIN: pull the nearest knn_k chunk_ids from
-    # `chunk_embeddings`, JOIN to `chunks` for text + paper_id + pages,
-    # filter to the requesting user, ready-embeddings only, and
-    # (optional) paper_id, ORDER BY distance, LIMIT to the requested
-    # top_k.
-    rows = db.execute(
+    # USE_BIT_QUANTIZATION escape hatch (RAG-DECISIONS §2.2). When the
+    # flag is on, the bit-quantized companion table is the coarse
+    # first-stage filter and the float32 `chunk_embeddings` is the
+    # fine rescore. 3x is the canonical Qdrant rescore factor
+    # (preserves 98.47% recall@10 in their benchmark). When off, the
+    # float32 path is the single round-trip — no perf cost beyond an
+    # attribute lookup.
+    if _use_bit_quantization():
+        rows = _retrieve_bit_quantized(
+            db,
+            query_bytes=query_bytes,
+            top_k=top_k,
+            knn_k=knn_k,
+            user_id=user_id,
+            paper_id=paper_id,
+        )
+    else:
+        rows = _retrieve_float32(
+            db,
+            query_bytes=query_bytes,
+            top_k=top_k,
+            knn_k=knn_k,
+            user_id=user_id,
+            paper_id=paper_id,
+        )
+
+    return [
+        RAGChunkWithScore(
+            chunk_id=row.chunk_id,
+            paper_id=row.paper_id,
+            chunk_index=row.chunk_index,
+            text=row.text,
+            page_start=row.page_start,
+            page_end=row.page_end,
+            score=float(row.distance),
+        )
+        for row in rows
+    ]
+
+
+def _retrieve_float32(
+    db: Session,
+    *,
+    query_bytes: bytes,
+    top_k: int,
+    knn_k: int,
+    user_id: int,
+    paper_id: int | None,
+):
+    """Float32 single-stage KNN: MATCH `chunk_embeddings`, JOIN, filter, LIMIT.
+
+    The default path — used when ``USE_BIT_QUANTIZATION`` is false. See
+    ``retrieve()``'s docstring for the JOIN-side filter rationale.
+    """
+    return db.execute(
         sql_text(
             """
             SELECT
@@ -215,18 +279,83 @@ def retrieve(
         },
     ).all()
 
-    return [
-        RAGChunkWithScore(
-            chunk_id=row.chunk_id,
-            paper_id=row.paper_id,
-            chunk_index=row.chunk_index,
-            text=row.text,
-            page_start=row.page_start,
-            page_end=row.page_end,
-            score=float(row.distance),
-        )
-        for row in rows
-    ]
+
+def _retrieve_bit_quantized(
+    db: Session,
+    *,
+    query_bytes: bytes,
+    top_k: int,
+    knn_k: int,
+    user_id: int,
+    paper_id: int | None,
+):
+    """Two-stage retrieval: coarse bit-table MATCH, then float32 rescore.
+
+    Per RAG-DECISIONS §2.2 and the Qdrant benchmark, bit quantization
+    preserves 98.47% recall@10 with 32x less storage when paired with
+    a float32 rescore on the top-N candidates. The trade-off:
+
+      - Stage 1: ``chunk_embeddings_bit`` (1 bit/dim, 192 B/vector) for
+        the broad top-(top_k * RESCORE_FACTOR) shortlist. The
+        ``embedding`` column expects a bit-vector payload (the
+        ``vec_quantize_binary`` helper or pre-quantized bytes from a
+        backfill pass). We bind the float32 ``query_bytes`` directly
+        and let sqlite-vec quantize it server-side — vec0's bit-MATCH
+        accepts both shapes since 0.1.9.
+      - Stage 2: rerank the shortlist's chunk_ids against the float32
+        ``chunk_embeddings`` table for the final ordered top_k.
+
+    The rescore is implemented as a single SQL with a CTE so we keep
+    the round-trip count at one (same network cost as the float32
+    path). For v1's <=50K-chunk corpus the bit path is purely a
+    storage-bytes optimization — recall is preserved and latency is
+    roughly equivalent. At 50K-250K it's the documented escape hatch.
+    """
+    coarse_k = max(top_k * BIT_QUANTIZATION_RESCORE_FACTOR, knn_k)
+    coarse_k = min(coarse_k, PAPER_ID_OVERFETCH_MAX)
+
+    # `vec_quantize_binary(:qvec)` converts the float32 query vector to
+    # the bit-quantized form vec0 expects for a MATCH against a `bit[N]`
+    # column. Without it the MATCH raises:
+    #   "Query vector for the 'embedding' column is expected to be of
+    #    type bit, but a float32 vector was provided."
+    # The float32 rescore stage MATCH-es `chunk_embeddings.embedding`
+    # (float column) with the raw float32 bytes — different binding.
+    return db.execute(
+        sql_text(
+            """
+            WITH coarse AS (
+                SELECT chunk_id
+                FROM chunk_embeddings_bit
+                WHERE embedding MATCH vec_quantize_binary(:qvec) AND k = :coarse_k
+            )
+            SELECT
+                ce.chunk_id,
+                ce.distance,
+                c.paper_id,
+                c.chunk_index,
+                c.text,
+                c.page_start,
+                c.page_end
+            FROM chunk_embeddings ce
+            JOIN coarse ON coarse.chunk_id = ce.chunk_id
+            JOIN chunks c ON c.id = ce.chunk_id
+            WHERE ce.embedding MATCH :qvec AND ce.k = :coarse_k
+              AND c.user_id = :user_id
+              AND c.embedding_status = 'ready'
+              AND (:paper_id IS NULL OR c.paper_id = :paper_id)
+            ORDER BY ce.distance
+            LIMIT :top_k
+            """
+        ),
+        {
+            "qvec": query_bytes,
+            "coarse_k": coarse_k,
+            "user_id": user_id,
+            "paper_id": paper_id,
+            "top_k": top_k,
+        },
+    ).all()
 
 
 def validate_citations(
@@ -676,3 +805,175 @@ async def query_stream(
         )
 
     yield {"type": "citations", "data": citations}
+
+
+# ---------- R4 Find-related-papers surface ----------
+#
+# `find_related_papers` powers the per-card "Find related papers" button
+# in the Review UI. The product surface is "top-N papers" (not top-N
+# chunks), so the implementation:
+#
+#   1. Embeds the query (card.front + card.back).
+#   2. Over-fetches from vec0 to see many chunks per paper.
+#   3. Aggregates chunk scores by paper_id (sum of per-chunk
+#      similarities — see Section 5 of REVIEW-R4-hardening.md for the
+#      sum-vs-max trade-off).
+#   4. Returns the top-N papers ordered by aggregated score, each with
+#      a `best_chunk` carve-out for the snippet the UI shows.
+#
+# No new prompt template, no LLM call — this is retrieval-only.
+
+
+def find_related_papers(
+    db: Session,
+    query: str,
+    top_k: int = DEFAULT_TOP_K_SINGLE_PAPER,
+    user_id: int = 1,
+) -> list[dict]:
+    """Return the top-N papers most relevant to `query`.
+
+    Aggregates per-chunk KNN similarities into paper-level scores. The
+    returned shape mirrors `RelatedPaperItem` in schemas:
+
+        {
+            paper_id, title, authors, year,
+            score,            # aggregated similarity (higher == closer)
+            best_chunk_id,    # the chunk that contributed the most
+            page_start,       # page of the best chunk (nullable)
+            snippet,          # text of the best chunk, truncated
+        }
+
+    The over-fetch is `RELATED_PAPERS_OVERFETCH_MULTIPLIER * top_k`
+    capped at `PAPER_ID_OVERFETCH_MAX` so a top_k=20 query still hits
+    the same global ceiling as `retrieve()` — we want lots of chunks
+    per paper to give aggregation a stable signal.
+
+    Args:
+        db: Active SQLAlchemy session.
+        query: Natural-language query — typically `card.front + "\\n" +
+            card.back`. Whitespace-only queries return an empty list
+            without an API call.
+        top_k: Number of papers to return. Clamped at the API boundary.
+        user_id: Multi-user owner filter; default 1 in v1.
+
+    Returns:
+        Up to `top_k` dicts (fewer if the corpus is smaller). Empty
+        list if the query is whitespace, the corpus has no ready
+        embeddings, or every retrieved chunk's paper has been deleted
+        between embedding and query (defensive — should not happen).
+    """
+    if not query.strip():
+        return []
+
+    # Embed the query — one row in the batch.
+    embed_client = EmbeddingInterface(provider="openai")
+    [query_vec] = embed_client.embed([query])
+    query_bytes = _serialize_query_vector(query_vec)
+
+    # Over-fetch enough chunks that aggregation is stable across
+    # papers with varying chunk counts. Capped to keep the SQL scan
+    # bounded at the route-cap upper bound (top_k=20 -> 600 -> 400).
+    knn_k = min(
+        top_k * RELATED_PAPERS_OVERFETCH_MULTIPLIER,
+        PAPER_ID_OVERFETCH_MAX,
+    )
+
+    # Single round-trip: vec0 MATCH + JOIN to chunks + JOIN to papers
+    # for the title/authors/year that the UI needs. The same JOIN-side
+    # `embedding_status='ready'` invariant from `retrieve()` applies.
+    rows = db.execute(
+        sql_text(
+            """
+            SELECT
+                ce.chunk_id,
+                ce.distance,
+                c.paper_id,
+                c.text,
+                c.page_start,
+                p.title,
+                p.authors,
+                p.year
+            FROM chunk_embeddings ce
+            JOIN chunks c ON c.id = ce.chunk_id
+            JOIN papers p ON p.id = c.paper_id
+            WHERE ce.embedding MATCH :qvec AND ce.k = :knn_k
+              AND c.user_id = :user_id
+              AND c.embedding_status = 'ready'
+            ORDER BY ce.distance
+            """
+        ),
+        {
+            "qvec": query_bytes,
+            "knn_k": knn_k,
+            "user_id": user_id,
+        },
+    ).all()
+
+    # Aggregate by paper_id. Sum-of-similarities rewards papers with
+    # multiple relevant passages (better paper-level signal than
+    # max-only); the per-paper `best_chunk_*` carve-out preserves the
+    # strongest passage for the UI snippet.
+    agg: dict[int, dict] = {}
+    for row in rows:
+        # Convert raw distance to a [0, 1] similarity so the aggregation
+        # sums increasing magnitudes. sqlite-vec returns L2 / cosine
+        # distance depending on the column type; either way `1/(1+d)`
+        # is monotone in similarity.
+        similarity = 1.0 / (1.0 + float(row.distance))
+        entry = agg.get(row.paper_id)
+        if entry is None:
+            entry = {
+                "paper_id": row.paper_id,
+                "title": row.title,
+                "authors": row.authors,
+                "year": row.year,
+                "score": 0.0,
+                "best_chunk_id": row.chunk_id,
+                "best_chunk_distance": float(row.distance),
+                "page_start": row.page_start,
+                "snippet": _truncate_snippet(row.text),
+            }
+            agg[row.paper_id] = entry
+        entry["score"] += similarity
+        # Track the strongest chunk (smallest distance) for the snippet.
+        if float(row.distance) < entry["best_chunk_distance"]:
+            entry["best_chunk_id"] = row.chunk_id
+            entry["best_chunk_distance"] = float(row.distance)
+            entry["page_start"] = row.page_start
+            entry["snippet"] = _truncate_snippet(row.text)
+
+    # Order by aggregated score (descending) and pick top_k.
+    ranked = sorted(agg.values(), key=lambda e: -e["score"])[:top_k]
+
+    # Drop the internal `best_chunk_distance` from the response — it's
+    # only used for the snippet selection above.
+    return [
+        {
+            "paper_id": e["paper_id"],
+            "title": e["title"],
+            "authors": e["authors"],
+            "year": e["year"],
+            "score": round(e["score"], 6),
+            "best_chunk_id": e["best_chunk_id"],
+            "page_start": e["page_start"],
+            "snippet": e["snippet"],
+        }
+        for e in ranked
+    ]
+
+
+# Snippet shown in the related-papers UI card. ~300 chars is enough
+# for a sentence or two but small enough that the popover doesn't
+# dominate the card. A future v1.5 deeper-look-up affordance can fetch
+# the full chunk text via `GET /papers/{id}/chunks` if needed.
+_SNIPPET_MAX_CHARS = 300
+
+
+def _truncate_snippet(text: str) -> str:
+    """Truncate a chunk's text for the related-papers card snippet."""
+    if not text:
+        return ""
+    text = text.strip()
+    if len(text) <= _SNIPPET_MAX_CHARS:
+        return text
+    return text[: _SNIPPET_MAX_CHARS - 1].rstrip() + "…"

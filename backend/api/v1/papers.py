@@ -43,9 +43,17 @@ from backend.db.schemas import (
     PaperListResponse,
     PaperResponse,
     PaperWithChunksResponse,
+    RelatedPaperItem,
+    RelatedPapersRequest,
+    RelatedPapersResponse,
     _EmbeddingStatusSummary,
 )
-from backend.services import paper_service
+from backend.services import paper_service, rag_service
+from backend.services.rag_constants import (
+    DEFAULT_TOP_K_SINGLE_PAPER,
+    MAX_TOP_K,
+    MIN_TOP_K,
+)
 
 router = APIRouter()
 
@@ -231,6 +239,64 @@ def list_papers_endpoint(
         "page": result["page"],
         "page_size": result["page_size"],
     }
+
+
+# ---------- POST /related ----------
+#
+# Declared BEFORE `/{paper_id}` so FastAPI's path matcher resolves
+# `/related` here rather than treating "related" as a `paper_id` int
+# (which it can't parse). Same precedent as `/upload`'s placement above.
+
+
+@router.post("/related", response_model=RelatedPapersResponse)
+def find_related_papers_endpoint(
+    body: RelatedPapersRequest,
+    db: Session = Depends(get_db),
+):
+    """Find papers most related to `query`.
+
+    Per RAG-DECISIONS §5 row 8 (`POST /papers/related`). Body:
+
+      - `query` (required): natural-language query, typically the
+        card.front + card.back concatenation.
+      - `top_k` (optional): number of papers to return. Defaults to 3
+        (matching the Explain affordance's chunk-top_k). Clamped to
+        [1, 20] for parity with `/rag/query`.
+
+    Returns `{items: [{paper_id, title, authors, year, score,
+    best_chunk_id, page_start, snippet}, ...]}` ordered by aggregated
+    similarity (descending — closest first).
+
+    Errors:
+      - 422 if `query` is empty/whitespace or `top_k` is out of range.
+
+    Encoded-URLs note: no user-supplied content is interpolated into
+    the URL path here — body parsing handles validation. The audit
+    pass in REVIEW-R4-hardening.md §5 confirms the same for the
+    related-papers endpoint and all R2-R3 RAG endpoints.
+    """
+    query_text = (body.query or "").strip()
+    if not query_text:
+        raise HTTPException(
+            status_code=422,
+            detail="`query` must be a non-empty string",
+        )
+
+    if body.top_k is not None and not (MIN_TOP_K <= body.top_k <= MAX_TOP_K):
+        raise HTTPException(
+            status_code=422,
+            detail=f"`top_k` must be between {MIN_TOP_K} and {MAX_TOP_K}",
+        )
+
+    resolved_top_k = body.top_k if body.top_k is not None else DEFAULT_TOP_K_SINGLE_PAPER
+    items = rag_service.find_related_papers(
+        db=db,
+        query=query_text,
+        top_k=resolved_top_k,
+    )
+    return RelatedPapersResponse(
+        items=[RelatedPaperItem(**item) for item in items],
+    )
 
 
 # ---------- GET /{id} ----------

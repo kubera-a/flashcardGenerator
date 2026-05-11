@@ -577,3 +577,106 @@ def test_paper_created_at_roundtrips_consistently(tmp_path):
     diff = (datetime.now(UTC).replace(tzinfo=None) - paper.created_at).total_seconds()
     assert 0 <= diff < 60  # generous window for test flakiness
     db.close()
+
+
+# ---------- R4: USE_BIT_QUANTIZATION plumbing ----------
+
+
+def test_init_db_creates_bit_table_when_flag_on(monkeypatch, tmp_path):
+    """When USE_BIT_QUANTIZATION=true, init_db creates `chunk_embeddings_bit`
+    + the cascade trigger. When false, the bit table is absent.
+
+    Tests against a file-backed engine so the production `init_db()`
+    path (bound to the prod engine) doesn't pollute test state. We
+    monkeypatch the prod engine's URL to a per-test file and call
+    `init_db()` directly.
+    """
+    import importlib
+
+    # Point the prod engine at a per-test file.
+    db_path = tmp_path / "bitq_on.db"
+    monkeypatch.setenv("USE_BIT_QUANTIZATION", "true")
+    monkeypatch.setenv("FLASHCARD_DATA_DIR", str(tmp_path))
+
+    # Reload settings + database modules so the env var is picked up.
+    from config import settings as _settings_mod
+    importlib.reload(_settings_mod)
+    from backend.db import database as _db_mod
+    importlib.reload(_db_mod)
+
+    _db_mod.init_db()
+
+    inspector = inspect(_db_mod.engine)
+    table_names = set(inspector.get_table_names())
+    # The bit table is a virtual table; SQLAlchemy's inspector includes
+    # vec0 virtual tables in get_table_names() on recent SQLAlchemy.
+    # Defensive: query sqlite_master directly for the test.
+    with _db_mod.engine.connect() as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' AND name IN "
+                    "('chunk_embeddings','chunk_embeddings_bit')"
+                )
+            ).fetchall()
+        }
+    _db_mod.engine.dispose()
+
+    assert "chunk_embeddings" in names
+    assert "chunk_embeddings_bit" in names, (
+        f"bit companion table missing when flag is on; saw {names}"
+    )
+
+    # Reset the env + module state so subsequent tests see the default.
+    monkeypatch.delenv("USE_BIT_QUANTIZATION", raising=False)
+    importlib.reload(_settings_mod)
+    importlib.reload(_db_mod)
+
+
+def test_init_db_skips_bit_table_when_flag_off(monkeypatch, tmp_path):
+    """Default-off path: bit table is absent (zero storage cost)."""
+    import importlib
+
+    monkeypatch.setenv("FLASHCARD_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("USE_BIT_QUANTIZATION", raising=False)
+
+    from config import settings as _settings_mod
+    importlib.reload(_settings_mod)
+    from backend.db import database as _db_mod
+    importlib.reload(_db_mod)
+
+    _db_mod.init_db()
+
+    with _db_mod.engine.connect() as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' AND name IN "
+                    "('chunk_embeddings','chunk_embeddings_bit')"
+                )
+            ).fetchall()
+        }
+    _db_mod.engine.dispose()
+
+    assert "chunk_embeddings" in names
+    assert "chunk_embeddings_bit" not in names, (
+        f"bit table created with flag off; storage waste — saw {names}"
+    )
+
+    # Reset module state for downstream tests.
+    importlib.reload(_settings_mod)
+    importlib.reload(_db_mod)
+
+
+def test_chunk_embeddings_bit_ddl_includes_bit_column_type():
+    """Sanity: the DDL helper produces a `bit[N]` column type."""
+    from backend.db.database import _chunk_embeddings_bit_ddl
+
+    ddl = _chunk_embeddings_bit_ddl(1536)
+    assert "chunk_embeddings_bit" in ddl
+    assert "bit[1536]" in ddl
+    assert "IF NOT EXISTS" in ddl  # idempotent

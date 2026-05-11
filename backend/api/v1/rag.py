@@ -28,6 +28,7 @@ from sse_starlette.sse import EventSourceResponse
 from backend.db.database import get_db
 from backend.db.schemas import RAGAnswer, RAGQueryRequest
 from backend.services import rag_service
+from backend.services.rag_constants import MAX_TOP_K, MIN_TOP_K
 from backend.services.rag_service import CitationHallucinationError
 
 logger = logging.getLogger(__name__)
@@ -35,11 +36,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-# Hard cap on `top_k` so a runaway client request can't bypass the
-# latency budget. The RAG-DECISIONS.md §1 defaults are 3 (Explain) and
-# 8 (Ask Library); 20 is the absolute ceiling.
-_MAX_TOP_K = 20
-_MIN_TOP_K = 1
+# Hard caps on `top_k` are centralised in `backend.services.rag_constants`
+# (CRITIQUE-r3.md #14). Local aliases preserved for the existing
+# function bodies — switching to the imported names would also work,
+# but renames have a habit of getting reverted in cycle-2 fixes.
+_MAX_TOP_K = MAX_TOP_K
+_MIN_TOP_K = MIN_TOP_K
 
 
 @router.post("/query", response_model=RAGAnswer)

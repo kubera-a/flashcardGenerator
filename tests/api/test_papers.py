@@ -424,3 +424,147 @@ def test_upload_empty_bib_returns_400(client):
         files={"file": ("empty.bib", b"% just a comment\n", "text/x-bibtex")},
     )
     assert resp.status_code == 400
+
+
+# ---------- R4: POST /papers/related ----------
+
+
+def _seed_corpus_for_related(db_session, n_papers: int = 3) -> list[Paper]:
+    """Build N papers with one ready chunk each. Returns the Paper rows."""
+    papers: list[Paper] = []
+    for i in range(n_papers):
+        p = Paper(
+            user_id=1,
+            title=f"Paper {i}",
+            authors=f"Author {i}",
+            year=2020 + i,
+            source="upload",
+            file_path=f"/tmp/p{i}.pdf",
+        )
+        db_session.add(p)
+        db_session.commit()
+        db_session.refresh(p)
+
+        c = Chunk(
+            user_id=1,
+            paper_id=p.id,
+            chunk_index=0,
+            text=f"This is the body of paper {i}, with some content about a topic.",
+            page_start=1,
+            page_end=1,
+            token_count=20,
+            embedding_model_version="text-embedding-3-small",
+            embedding_status="ready",
+        )
+        db_session.add(c)
+        db_session.commit()
+        papers.append(p)
+    return papers
+
+
+def _seed_related_vectors(db_session, papers: list[Paper]) -> None:
+    """Insert deterministic vectors so the related-query is solvable."""
+    v = struct.pack(f"{1536}f", *([0.5 / (1536**0.5)] * 1536))
+    for p in papers:
+        for c in p.chunks:
+            db_session.execute(
+                text(
+                    "INSERT INTO chunk_embeddings(chunk_id, embedding) "
+                    "VALUES (:cid, :e)"
+                ),
+                {"cid": c.id, "e": v},
+            )
+    db_session.commit()
+
+
+def _patch_related_embed(monkeypatch) -> None:
+    """Stub EmbeddingInterface so the route's retrieval call doesn't hit OpenAI."""
+    v = [0.5 / (1536**0.5)] * 1536
+    fake = MagicMock()
+    fake.embed.return_value = [v]
+    monkeypatch.setattr(
+        "backend.services.rag_service.EmbeddingInterface",
+        lambda **_kwargs: fake,
+    )
+
+
+def test_related_happy_path_returns_papers(client, db_session, monkeypatch):
+    papers = _seed_corpus_for_related(db_session, n_papers=3)
+    _seed_related_vectors(db_session, papers)
+    _patch_related_embed(monkeypatch)
+
+    resp = client.post(
+        "/api/v1/papers/related",
+        json={"query": "some question about a topic", "top_k": 3},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "items" in body
+    items = body["items"]
+    assert len(items) == 3
+    for item in items:
+        assert "paper_id" in item
+        assert "title" in item
+        assert "score" in item
+        assert "best_chunk_id" in item
+        assert "snippet" in item
+
+
+def test_related_empty_query_returns_422(client):
+    resp = client.post("/api/v1/papers/related", json={"query": "   "})
+    assert resp.status_code == 422
+
+
+def test_related_top_k_out_of_range_returns_422(client):
+    resp = client.post(
+        "/api/v1/papers/related",
+        json={"query": "ok", "top_k": 0},
+    )
+    assert resp.status_code == 422
+    resp = client.post(
+        "/api/v1/papers/related",
+        json={"query": "ok", "top_k": 21},
+    )
+    assert resp.status_code == 422
+
+
+def test_related_empty_corpus_returns_empty_items(client, monkeypatch):
+    """No papers in the DB -> 200 with empty items list (not 404)."""
+    _patch_related_embed(monkeypatch)
+    resp = client.post("/api/v1/papers/related", json={"query": "anything"})
+    assert resp.status_code == 200
+    assert resp.json() == {"items": []}
+
+
+def test_related_default_top_k_is_3(client, db_session, monkeypatch):
+    """Body without `top_k` defaults to 3 papers."""
+    papers = _seed_corpus_for_related(db_session, n_papers=5)
+    _seed_related_vectors(db_session, papers)
+    _patch_related_embed(monkeypatch)
+
+    resp = client.post("/api/v1/papers/related", json={"query": "topic"})
+    assert resp.status_code == 200
+    assert len(resp.json()["items"]) == 3
+
+
+def test_related_does_not_shadow_paper_detail_route(client, monkeypatch):
+    """The `POST /related` route must be processed by the new endpoint,
+    not accidentally captured by `GET /{paper_id}`'s int-parsing of
+    the literal string "related". Route ordering (related registered
+    BEFORE {paper_id}) is the guard that keeps this from regressing.
+
+    Positive check: POST /related with a valid body returns 200, even
+    on an empty corpus — proving the route is reached. A
+    cross-method check (e.g. GET /related → 422) is unreliable here
+    because FastAPI's `GET /{paper_id}` happily attempts to parse
+    "related" as int and returns 422; the int-parse failure means
+    GET-side shadowing IS expected behaviour for unknown GET subpaths.
+    """
+    _patch_related_embed(monkeypatch)
+    resp = client.post(
+        "/api/v1/papers/related",
+        json={"query": "anything"},
+    )
+    # 200 confirms the dispatcher reached the new endpoint.
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"items": []}

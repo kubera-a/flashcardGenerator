@@ -8,7 +8,7 @@ import sqlite_vec
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from config.settings import DATA_DIR, EMBEDDING_CONFIG
+from config.settings import DATA_DIR, EMBEDDING_CONFIG, USE_BIT_QUANTIZATION
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +180,35 @@ def _chunk_embeddings_ddl(dim: int) -> str:
     )
 
 
+def _chunk_embeddings_bit_ddl(dim: int) -> str:
+    """Return the bit-quantized companion table DDL.
+
+    Created iff ``USE_BIT_QUANTIZATION=true`` (RAG-DECISIONS §2.2). The
+    bit column stores 1 bit/dim (192 B/vector at 1536 dims) vs. 6144 B
+    for the float32 source-of-truth. Populated separately — R4 only
+    ships the DDL + the rescore query path; the bulk-quantize backfill
+    is a v1.5 operational chore.
+    """
+    return (
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings_bit USING vec0("
+        f"chunk_id INTEGER PRIMARY KEY, embedding bit[{dim}])"
+    )
+
+
+# Companion trigger that mirrors the float32 cascade-cleanup to the bit
+# table. Idempotent. Only installed when `USE_BIT_QUANTIZATION=true`;
+# when off the bit table doesn't exist so the trigger has nothing to
+# fire on.
+_CHUNK_EMBEDDINGS_BIT_DELETE_TRIGGER = (
+    "CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings_bit "
+    "AFTER DELETE ON chunks "
+    "FOR EACH ROW "
+    "BEGIN "
+    "    DELETE FROM chunk_embeddings_bit WHERE chunk_id = OLD.id; "
+    "END"
+)
+
+
 # Module-level alias preserved for backwards compatibility with any external
 # callers that referenced the constant directly. The hard-coded 1536 here
 # matches the production default; the actual DDL used in `init_db()` is
@@ -299,6 +328,17 @@ def init_db() -> None:
         # virtual tables, so without this trigger embedding rows
         # would leak on every paper delete. See CRITIQUE-r0.md #C2.
         conn.execute(text(_CHUNK_EMBEDDINGS_DELETE_TRIGGER))
+        # Bit-quantization escape hatch (RAG-DECISIONS §2.2, R4).
+        # Companion table + cleanup trigger only created when the flag
+        # is on — flipping the flag in v1 storage is a deliberate
+        # operational decision (the populate-the-bit-table backfill is
+        # a separate chore). When the flag is off, the bit table
+        # doesn't exist and `chunk_embeddings_bit` references in the
+        # retrieval service are unreachable (the `_use_bit_quantization`
+        # guard short-circuits before any SQL is issued).
+        if USE_BIT_QUANTIZATION:
+            conn.execute(text(_chunk_embeddings_bit_ddl(expected_dim)))
+            conn.execute(text(_CHUNK_EMBEDDINGS_BIT_DELETE_TRIGGER))
         conn.commit()
 
     # Run migrations for existing databases

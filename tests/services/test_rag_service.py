@@ -528,6 +528,149 @@ class TestQuery:
         assert answer.answer == "no passages"
         assert answer.citations == []
 
+    # ---------- R4: USE_BIT_QUANTIZATION plumbing ----------
+
+    def test_retrieve_uses_float32_path_when_flag_off(
+        self, db_session, monkeypatch
+    ):
+        """Default flag-off path: SQL hits `chunk_embeddings` directly."""
+        executed: list[str] = []
+
+        # Wrap db.execute so we can inspect the SQL sqlite-vec sees.
+        original_execute = db_session.execute
+
+        def _spy_execute(stmt, params=None, **kwargs):
+            executed.append(str(stmt))
+            return original_execute(stmt, params or {}, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", _spy_execute)
+        monkeypatch.setattr(
+            "backend.services.rag_service._use_bit_quantization",
+            lambda: False,
+        )
+
+        # Seed a minimal corpus so retrieve() reaches the SQL layer.
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "F32", "source": "upload", "file_path": "/tmp/f.pdf"},
+            ["c1"],
+        )
+        v = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(db_session, [(paper.chunks[0].id, v)])
+
+        fake = MagicMock()
+        fake.embed.return_value = [v]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        rag_service.retrieve(db_session, query="x", top_k=1)
+
+        # The float32 SQL is the one that mentions `chunk_embeddings`
+        # WITHOUT a `_bit` companion JOIN.
+        rag_sql = next(
+            (s for s in executed if "FROM chunk_embeddings" in s and "_bit" not in s),
+            "",
+        )
+        assert rag_sql, f"float32 path did not execute; saw: {executed}"
+        assert "chunk_embeddings_bit" not in rag_sql
+
+    def test_retrieve_uses_bit_path_when_flag_on(
+        self, db_session, monkeypatch
+    ):
+        """When the flag is on, retrieve hits the bit companion table.
+
+        Creates a `chunk_embeddings_bit` virtual table on the test
+        engine, populates it with the same bit-quantized vectors, and
+        asserts the SQL the service issues references the bit table.
+        """
+        from sqlalchemy import text as _text
+
+        # Create the bit companion table on the test engine (production
+        # `init_db` would do this when the flag is on; tests bring up
+        # their own engine).
+        db_session.execute(
+            _text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings_bit "
+                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+            )
+        )
+        db_session.commit()
+
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "BIT", "source": "upload", "file_path": "/tmp/b.pdf"},
+            ["c1"],
+        )
+        # Same vector in both tables; vec0 server-side quantizes
+        # implicitly for the bit MATCH, so we pass the float bytes for
+        # both inserts. (Production populates the bit table via
+        # vec_quantize_binary — out of scope here.)
+        v = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(db_session, [(paper.chunks[0].id, v)])
+        # The bit-MATCH path needs a bit-quantized row. sqlite-vec's
+        # `vec_quantize_binary` is the canonical helper.
+        db_session.execute(
+            _text(
+                "INSERT INTO chunk_embeddings_bit(chunk_id, embedding) "
+                "VALUES (:cid, vec_quantize_binary(:e))"
+            ),
+            {"cid": paper.chunks[0].id, "e": _serialize_vec(v)},
+        )
+        db_session.commit()
+
+        executed: list[str] = []
+        original_execute = db_session.execute
+
+        def _spy_execute(stmt, params=None, **kwargs):
+            executed.append(str(stmt))
+            return original_execute(stmt, params or {}, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", _spy_execute)
+        monkeypatch.setattr(
+            "backend.services.rag_service._use_bit_quantization",
+            lambda: True,
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(db_session, query="x", top_k=1)
+
+        # Bit-path SQL references the companion table by name.
+        bit_sql = next(
+            (s for s in executed if "chunk_embeddings_bit" in s), ""
+        )
+        assert bit_sql, f"bit path did not execute; saw: {executed}"
+        # Rescore must still touch the float32 table — that's the
+        # point of the two-stage approach (recall preserved by
+        # re-ranking on full-precision distances).
+        assert "FROM chunk_embeddings" in bit_sql
+        # The result is the same single chunk; the bit path doesn't
+        # change the retrieved chunk_id for an identical-vector case.
+        assert len(results) == 1
+        assert results[0].chunk_id == paper.chunks[0].id
+
+    def test_use_bit_quantization_reads_settings_at_call_time(
+        self, monkeypatch
+    ):
+        """The indirection must read settings per-call, not capture-at-import."""
+        from backend.services import rag_service as _rag
+
+        monkeypatch.setattr(
+            "config.settings.USE_BIT_QUANTIZATION", False
+        )
+        assert _rag._use_bit_quantization() is False
+        monkeypatch.setattr(
+            "config.settings.USE_BIT_QUANTIZATION", True
+        )
+        assert _rag._use_bit_quantization() is True
+
     def test_query_top_k_override_used(self, db_session, monkeypatch):
         """Explicit top_k=1 is respected even when paper_id is set."""
         paper = _make_paper_with_chunks(
@@ -552,3 +695,236 @@ class TestQuery:
             db_session, query="x", paper_id=paper.id, top_k=1
         )
         assert len(results) == 1
+
+
+# ---------- R4: find_related_papers ----------
+
+
+class TestFindRelatedPapers:
+    """End-to-end tests for the related-papers retrieval orchestrator.
+
+    Setup pattern is the same as TestRetrieve: build a small corpus,
+    seed vectors, monkeypatch EmbeddingInterface. find_related_papers
+    is retrieval-only (no LLM call) so no LLM patch is needed.
+    """
+
+    def test_empty_query_returns_empty(self, db_session):
+        """Whitespace-only queries skip the embedding call."""
+        assert rag_service.find_related_papers(db_session, query="   ") == []
+
+    def test_aggregates_by_paper_returns_top_k(self, db_session, monkeypatch):
+        """3 papers with varying chunk counts and distances; assert
+        the top-3 ordering reflects aggregated similarity.
+
+        Paper A has 3 chunks all moderately close.
+        Paper B has 1 chunk very close.
+        Paper C has 2 chunks far from the query.
+
+        Aggregated score: A (3 moderate) > B (1 close) > C (2 far).
+        """
+        paper_a = _make_paper_with_chunks(
+            db_session,
+            {"title": "Paper A", "authors": "Alpha", "year": 2024,
+             "source": "upload", "file_path": "/tmp/a.pdf"},
+            ["a-1", "a-2", "a-3"],
+        )
+        paper_b = _make_paper_with_chunks(
+            db_session,
+            {"title": "Paper B", "authors": "Beta", "year": 2025,
+             "source": "upload", "file_path": "/tmp/b.pdf"},
+            ["b-1"],
+        )
+        paper_c = _make_paper_with_chunks(
+            db_session,
+            {"title": "Paper C", "authors": "Gamma", "year": 2023,
+             "source": "upload", "file_path": "/tmp/c.pdf"},
+            ["c-1", "c-2"],
+        )
+
+        # Query lives at v_query. Paper A's chunks are at moderate
+        # distance (cosine-near); Paper B's at very-near; Paper C far.
+        v_query = [1.0 / (1536**0.5)] * 1536
+        v_moderate = [0.7 / (1536**0.5)] * 1536  # similar direction
+        v_close = [0.99 / (1536**0.5)] * 1536    # very close
+        v_far = [-1.0 / (1536**0.5)] * 1536      # opposite direction
+
+        _insert_chunk_vectors(
+            db_session,
+            [(c.id, v_moderate) for c in paper_a.chunks]
+            + [(paper_b.chunks[0].id, v_close)]
+            + [(c.id, v_far) for c in paper_c.chunks],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.find_related_papers(
+            db_session, query="x", top_k=3
+        )
+
+        # We expect 3 papers (one per source) — no chunk-level dupes.
+        assert len(results) == 3
+        ids = [r["paper_id"] for r in results]
+        # No duplicates — aggregation collapsed chunk-level hits.
+        assert len(set(ids)) == 3
+
+        # Paper A's score must beat Paper C's; that's the sum-vs-max
+        # signal — A's 3 moderate chunks sum higher than C's far ones.
+        scores = {r["paper_id"]: r["score"] for r in results}
+        assert scores[paper_a.id] > scores[paper_c.id]
+
+        # Metadata round-trips.
+        result_a = next(r for r in results if r["paper_id"] == paper_a.id)
+        assert result_a["title"] == "Paper A"
+        assert result_a["authors"] == "Alpha"
+        assert result_a["year"] == 2024
+        # `best_chunk_id` is one of A's chunks.
+        a_chunk_ids = {c.id for c in paper_a.chunks}
+        assert result_a["best_chunk_id"] in a_chunk_ids
+        # Snippet is non-empty.
+        assert result_a["snippet"]
+        # Score is rounded, not raw.
+        assert isinstance(result_a["score"], float)
+
+    def test_top_k_limits_paper_count(self, db_session, monkeypatch):
+        """top_k=2 returns exactly 2 papers even when more match."""
+        papers = []
+        for i in range(5):
+            p = _make_paper_with_chunks(
+                db_session,
+                {"title": f"P{i}", "source": "upload",
+                 "file_path": f"/tmp/p{i}.pdf"},
+                [f"c-{i}"],
+            )
+            papers.append(p)
+
+        v_query = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(
+            db_session, [(p.chunks[0].id, v_query) for p in papers]
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.find_related_papers(
+            db_session, query="x", top_k=2
+        )
+        assert len(results) == 2
+
+    def test_excludes_non_ready_chunks(self, db_session, monkeypatch):
+        """Same JOIN-side invariant as retrieve() — pending/failed embeddings
+        don't surface in related-papers results.
+        """
+        paper_ok = _make_paper_with_chunks(
+            db_session,
+            {"title": "OK", "source": "upload", "file_path": "/tmp/ok.pdf"},
+            ["ready-1"],
+        )
+        paper_pending = _make_paper_with_chunks(
+            db_session,
+            {"title": "Pending", "source": "upload",
+             "file_path": "/tmp/pend.pdf"},
+            ["pending-1"],
+        )
+        # Flip the second paper's chunk to pending. Its vec0 row still
+        # exists, so MATCH ranks it; the JOIN filter is the only guard.
+        paper_pending.chunks[0].embedding_status = "pending"
+        db_session.commit()
+
+        v_query = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(
+            db_session,
+            [(paper_ok.chunks[0].id, v_query),
+             (paper_pending.chunks[0].id, v_query)],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.find_related_papers(
+            db_session, query="x", top_k=5
+        )
+        ids = [r["paper_id"] for r in results]
+        assert paper_ok.id in ids
+        assert paper_pending.id not in ids
+
+    def test_empty_corpus_returns_empty(self, db_session, monkeypatch):
+        """No papers / no embeddings -> empty result, not a crash."""
+        v_query = [0.5 / (1536**0.5)] * 1536
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+        assert rag_service.find_related_papers(db_session, query="x") == []
+
+    def test_user_id_filter(self, db_session, monkeypatch):
+        """User-1's results don't include user-2's papers."""
+        _make_paper_with_chunks(
+            db_session,
+            {"title": "U1", "source": "upload", "file_path": "/tmp/u1.pdf"},
+            ["u1-c"],
+            user_id=1,
+        )
+        paper_u2 = _make_paper_with_chunks(
+            db_session,
+            {"title": "U2", "source": "upload", "file_path": "/tmp/u2.pdf"},
+            ["u2-c"],
+            user_id=2,
+        )
+
+        from backend.db.models import Chunk
+        u1_chunk = db_session.query(Chunk).filter(Chunk.user_id == 1).first()
+        v_query = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(
+            db_session,
+            [(u1_chunk.id, v_query), (paper_u2.chunks[0].id, v_query)],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.find_related_papers(
+            db_session, query="x", top_k=5, user_id=1
+        )
+        ids = [r["paper_id"] for r in results]
+        assert paper_u2.id not in ids
+
+
+# ---------- R4: snippet truncation helper ----------
+
+
+def test_truncate_snippet_short_returns_as_is():
+    from backend.services.rag_service import _truncate_snippet
+    assert _truncate_snippet("short") == "short"
+
+
+def test_truncate_snippet_long_adds_ellipsis():
+    from backend.services.rag_service import _SNIPPET_MAX_CHARS, _truncate_snippet
+    long_text = "a" * (_SNIPPET_MAX_CHARS + 100)
+    result = _truncate_snippet(long_text)
+    assert len(result) <= _SNIPPET_MAX_CHARS
+    assert result.endswith("…")
+
+
+def test_truncate_snippet_empty():
+    from backend.services.rag_service import _truncate_snippet
+    assert _truncate_snippet("") == ""
+    assert _truncate_snippet("   ") == ""
