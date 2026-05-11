@@ -742,6 +742,145 @@ class TestQuery:
             for w in warnings_emitted
         ), f"expected fallback warning; got: {warnings_emitted}"
 
+    def test_bit_gap_flag_skips_bit_match_entirely(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r4-cycle2 #2 — when init_db has set
+        `BIT_POPULATE_GAP_DETECTED=True`, retrieve() must skip the bit
+        MATCH and go straight to the float32 path. Otherwise every
+        query in a gap-state deployment pays for two round-trips.
+        """
+        from sqlalchemy import text as _text
+
+        # Create the bit table (empty) — same precondition as the
+        # gap-state production deployment.
+        db_session.execute(
+            _text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings_bit "
+                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+            )
+        )
+        db_session.commit()
+
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "Gap", "source": "upload", "file_path": "/tmp/g.pdf"},
+            ["only-float"],
+        )
+        v = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(db_session, [(paper.chunks[0].id, v)])
+
+        # Spy on execute so we can verify the bit table was NOT queried.
+        executed: list[str] = []
+        original_execute = db_session.execute
+
+        def _spy_execute(stmt, params=None, **kwargs):
+            executed.append(str(stmt))
+            return original_execute(stmt, params or {}, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", _spy_execute)
+
+        # Flag on + gap detected → fast-path to float32.
+        monkeypatch.setattr("config.settings.USE_BIT_QUANTIZATION", True)
+        monkeypatch.setattr(
+            "backend.db.database.BIT_POPULATE_GAP_DETECTED", True
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(db_session, query="x", top_k=1)
+
+        # Result came back from the float path.
+        assert len(results) == 1
+        assert results[0].chunk_id == paper.chunks[0].id
+        # NO query mentioned the bit table — gap-flag short-circuited
+        # the wasted MATCH.
+        assert not any(
+            "chunk_embeddings_bit" in sql for sql in executed
+        ), f"bit MATCH ran despite gap flag; saw: {executed}"
+
+    def test_bit_path_happy_path_does_not_invoke_float_fallback(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r4-cycle2 #2 — when the bit table is fully populated
+        (no gap), the bit MATCH returns results and the float32 fallback
+        must NOT run. Otherwise every happy-path bit query pays for two
+        round-trips silently.
+        """
+        from sqlalchemy import text as _text
+
+        db_session.execute(
+            _text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings_bit "
+                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+            )
+        )
+        db_session.commit()
+
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "Happy", "source": "upload", "file_path": "/tmp/h.pdf"},
+            ["c1"],
+        )
+        v = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(db_session, [(paper.chunks[0].id, v)])
+        # Populate the bit table — no gap.
+        db_session.execute(
+            _text(
+                "INSERT INTO chunk_embeddings_bit(chunk_id, embedding) "
+                "VALUES (:cid, vec_quantize_binary(:e))"
+            ),
+            {"cid": paper.chunks[0].id, "e": _serialize_vec(v)},
+        )
+        db_session.commit()
+
+        executed: list[str] = []
+        original_execute = db_session.execute
+
+        def _spy_execute(stmt, params=None, **kwargs):
+            executed.append(str(stmt))
+            return original_execute(stmt, params or {}, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", _spy_execute)
+        monkeypatch.setattr("config.settings.USE_BIT_QUANTIZATION", True)
+        # Gap flag explicitly False — happy path.
+        monkeypatch.setattr(
+            "backend.db.database.BIT_POPULATE_GAP_DETECTED", False
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(db_session, query="x", top_k=1)
+
+        assert len(results) == 1
+        # The bit-stage SQL ran exactly once. The float-only fallback
+        # SQL did NOT run (we'd see a separate `FROM chunk_embeddings`
+        # statement WITHOUT a `_bit` reference if it had).
+        bit_sql_count = sum(
+            1 for s in executed if "chunk_embeddings_bit" in s
+        )
+        float_only_count = sum(
+            1 for s in executed
+            if "FROM chunk_embeddings" in s and "_bit" not in s
+        )
+        assert bit_sql_count == 1, (
+            f"expected exactly one bit-MATCH SQL, saw {bit_sql_count}: {executed}"
+        )
+        assert float_only_count == 0, (
+            f"float32 fallback ran on happy path; saw {float_only_count} "
+            f"float-only queries: {executed}"
+        )
+
     def test_query_top_k_override_used(self, db_session, monkeypatch):
         """Explicit top_k=1 is respected even when paper_id is set."""
         paper = _make_paper_with_chunks(

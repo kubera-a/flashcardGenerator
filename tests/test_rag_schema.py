@@ -680,3 +680,109 @@ def test_chunk_embeddings_bit_ddl_includes_bit_column_type():
     assert "chunk_embeddings_bit" in ddl
     assert "bit[1536]" in ddl
     assert "IF NOT EXISTS" in ddl  # idempotent
+
+
+def test_init_db_warns_and_sets_gap_flag_when_bit_table_under_populated(
+    monkeypatch, tmp_path
+):
+    """CRITIQUE-r4-cycle2 #1 — when the flag is on and the bit table is
+    under-populated vs the float table, `init_db()` must:
+
+      (a) emit a WARNING log so operators see the populate gap before
+          the first query returns silently empty;
+      (b) set `BIT_POPULATE_GAP_DETECTED=True` so `rag_service.retrieve`
+          can fast-path to the float32 SQL and skip the wasted bit
+          round-trip.
+
+    Cycle 1 added the warning code but the captured-at-import flag
+    broke testability; Cycle 2 fixes both.
+
+    Note on logging: we patch `_db_mod.logger.warning` directly rather
+    than relying on pytest's caplog. The latter is flaky across the
+    reload boundary because the logger object the reloaded module
+    refers to may not be the same instance pytest is capturing.
+    """
+    import importlib
+    import struct
+
+    monkeypatch.setenv("FLASHCARD_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("USE_BIT_QUANTIZATION", raising=False)
+
+    from config import settings as _settings_mod
+    importlib.reload(_settings_mod)
+    from backend.db import database as _db_mod
+    importlib.reload(_db_mod)
+
+    # Phase 1: flag off — init_db on a fresh DB. Populate the float
+    # table with a chunk so the "existing corpus" precondition holds.
+    _db_mod.init_db()
+    assert _db_mod.BIT_POPULATE_GAP_DETECTED is False
+
+    # Seed the float table with one chunk (mimics "ingested before flag").
+    from backend.db.models import Chunk, Paper
+    from sqlalchemy.orm import sessionmaker
+    SessionLocal = sessionmaker(bind=_db_mod.engine)  # noqa: N806
+    db = SessionLocal()
+    paper = Paper(title="pre-existing", source="upload")
+    db.add(paper)
+    db.commit()
+    db.refresh(paper)
+    chunk = Chunk(
+        paper_id=paper.id,
+        chunk_index=0,
+        text="x",
+        embedding_model_version="m",
+        embedding_status="ready",
+    )
+    db.add(chunk)
+    db.commit()
+    db.refresh(chunk)
+    vec = [0.0] * 1536
+    db.execute(
+        text(
+            "INSERT INTO chunk_embeddings(chunk_id, embedding) "
+            "VALUES (:c, :e)"
+        ),
+        {"c": chunk.id, "e": struct.pack(f"{len(vec)}f", *vec)},
+    )
+    db.commit()
+    db.close()
+
+    # Phase 2: flip the flag and re-run init_db. The bit table is
+    # created empty; the gap is detected.
+    monkeypatch.setenv("USE_BIT_QUANTIZATION", "true")
+    importlib.reload(_settings_mod)
+    # Don't reload _db_mod — its `_settings` alias already points at
+    # the reloaded settings module. Verify the symmetry:
+    # `database._settings.USE_BIT_QUANTIZATION` now reflects the env var.
+    assert _db_mod._settings.USE_BIT_QUANTIZATION is True
+
+    # Spy on the logger directly — caplog is unreliable across the
+    # reload + multi-engine boundary in this test.
+    captured: list[str] = []
+    original_warning = _db_mod.logger.warning
+
+    def _capture(msg, *args, **kwargs):
+        try:
+            captured.append(msg % args if args else msg)
+        except Exception:
+            captured.append(str(msg))
+        return original_warning(msg, *args, **kwargs)
+
+    monkeypatch.setattr(_db_mod.logger, "warning", _capture)
+
+    _db_mod.init_db()
+
+    # (a) warning fired.
+    assert any("under-populated" in m for m in captured), (
+        f"expected under-populated warning; got: {captured}"
+    )
+    # (b) gap flag set.
+    assert _db_mod.BIT_POPULATE_GAP_DETECTED is True
+
+    _db_mod.engine.dispose()
+
+    # Cleanup so downstream tests see the default state.
+    monkeypatch.delenv("USE_BIT_QUANTIZATION", raising=False)
+    importlib.reload(_settings_mod)
+    importlib.reload(_db_mod)

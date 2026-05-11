@@ -8,7 +8,16 @@ import sqlite_vec
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from config.settings import DATA_DIR, EMBEDDING_CONFIG, USE_BIT_QUANTIZATION
+from config import settings as _settings
+from config.settings import DATA_DIR, EMBEDDING_CONFIG
+
+# CRITIQUE-r4-cycle2 #1 — `USE_BIT_QUANTIZATION` is intentionally NOT
+# bound here as a module-level name. Cycle 1 captured it at import-time,
+# so tests that monkeypatch `config.settings.USE_BIT_QUANTIZATION` had
+# no effect on `init_db()`'s read of the flag — asymmetric with
+# `rag_service._use_bit_quantization()` which lives-reads from the
+# settings module. Use `_settings.USE_BIT_QUANTIZATION` everywhere
+# below so the symmetry is preserved.
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +99,19 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+# CRITIQUE-r4-cycle2 #2 — populate-gap state, computed once at init_db
+# time. Read by `rag_service` to decide whether the runtime fallback
+# from the bit path to the float32 path is needed.
+#
+# When the bit table is fully populated (or the flag is off), this is
+# False — bit queries take the single-round-trip happy path. When the
+# flag is on but the bit table is under-populated (the documented
+# populate gap), this is True — `rag_service` short-circuits to the
+# float32 path immediately rather than paying for two round-trips on
+# every query.
+BIT_POPULATE_GAP_DETECTED: bool = False
 
 
 def run_migrations() -> None:
@@ -336,7 +358,7 @@ def init_db() -> None:
         # doesn't exist and `chunk_embeddings_bit` references in the
         # retrieval service are unreachable (the `_use_bit_quantization`
         # guard short-circuits before any SQL is issued).
-        if USE_BIT_QUANTIZATION:
+        if _settings.USE_BIT_QUANTIZATION:
             conn.execute(text(_chunk_embeddings_bit_ddl(expected_dim)))
             conn.execute(text(_CHUNK_EMBEDDINGS_BIT_DELETE_TRIGGER))
             # CRITIQUE-r4 #1 — bit-quantization populate gap.
@@ -365,7 +387,11 @@ def init_db() -> None:
                 ).scalar()
                 or 0
             )
-            if float_count > 0 and bit_count < float_count:
+            # CRITIQUE-r4-cycle2 #2 — set the populate-gap flag at module
+            # scope so rag_service can fast-path the runtime fallback
+            # without paying for two round-trips per query.
+            _gap = float_count > 0 and bit_count < float_count
+            if _gap:
                 logger.warning(
                     "USE_BIT_QUANTIZATION=true but chunk_embeddings_bit is "
                     "under-populated: %d float rows vs %d bit rows. "
@@ -377,6 +403,12 @@ def init_db() -> None:
                     float_count,
                     bit_count,
                 )
+        else:
+            # Flag off — gap is N/A (idempotent re-init resets state).
+            _gap = False
+        # Apply the computed gap state to the module-level flag.
+        global BIT_POPULATE_GAP_DETECTED
+        BIT_POPULATE_GAP_DETECTED = _gap
         conn.commit()
 
     # Run migrations for existing databases

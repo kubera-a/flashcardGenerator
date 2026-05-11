@@ -202,7 +202,17 @@ def retrieve(
     # (preserves 98.47% recall@10 in their benchmark). When off, the
     # float32 path is the single round-trip — no perf cost beyond an
     # attribute lookup.
-    if _use_bit_quantization():
+    # CRITIQUE-r4-cycle2 #2 — when init_db detected a populate gap (bit
+    # table under-populated relative to the float table) we short-circuit
+    # to the float32 path and skip the bit MATCH entirely. This is the
+    # fast-path for the "flag flipped on an existing corpus, backfill
+    # hasn't run yet" deployment case — one round-trip instead of two.
+    # The per-query fallback below still catches the residual case
+    # where the gap is partial (some chunks in bit, some not).
+    from backend.db import database as _db
+    bit_gap = bool(getattr(_db, "BIT_POPULATE_GAP_DETECTED", False))
+
+    if _use_bit_quantization() and not bit_gap:
         rows = _retrieve_bit_quantized(
             db,
             query_bytes=query_bytes,
@@ -213,13 +223,12 @@ def retrieve(
         )
         # CRITIQUE-r4 #1 — bit-quantization populate gap (runtime guard).
         #
-        # If the bit table is empty (or under-populated for this user's
-        # chunks), the coarse CTE returns zero rows and we get an empty
-        # result for what would have been a non-empty float32 query.
-        # Detect that case and fall back to the float32 path so the
-        # user sees results — and log a warning so operators notice.
-        # init_db() emits a louder one-shot startup warning; this is
-        # the per-query safety net.
+        # Even after the init_db short-circuit above, the bit table can
+        # be partially populated (some chunks indexed, some not — e.g.,
+        # an ongoing backfill or a partial ingest race). When the bit
+        # MATCH returns zero rows we fall back to the float32 path so
+        # the user still sees results. This per-query check is the
+        # second guard; init_db's BIT_POPULATE_GAP_DETECTED is the first.
         if not rows:
             float_rows = _retrieve_float32(
                 db,

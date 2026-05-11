@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import axios from 'axios';
 import { papersApi, type RelatedPapersBody } from '../../api/client';
 import { getErrorMessage } from '../../api/errors';
 import { TOP_K_RELATED_PAPERS } from '../../api/rag-config';
@@ -62,22 +61,17 @@ export function RelatedPapersChip({
       // CRITIQUE-r4 #3 — cancel any previous in-flight request before
       // starting a new one; record this run's controller so the
       // unmount effect can abort it.
+      //
+      // CRITIQUE-r4-cycle2 #4 — the try/catch we had here was dead
+      // code (both branches rethrew unconditionally). The `finally`
+      // is preserved so the abortRef is cleared whether the call
+      // resolved or rejected.
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
       try {
         const resp = await papersApi.findRelated(body, ac.signal);
         return resp.data as RelatedPapersResponse;
-      } catch (err) {
-        // Surface cancellation as a recognisable rejection so React
-        // Query parks the mutation in `error` state — but the caller's
-        // unmount effect means there's no component left to render the
-        // banner. We rethrow rather than swallow so the mutation state
-        // is honest about not completing.
-        if (axios.isCancel(err)) {
-          throw err;
-        }
-        throw err;
       } finally {
         if (abortRef.current === ac) {
           abortRef.current = null;
