@@ -39,9 +39,9 @@ The provider is selected per session, stored on `sessions.llm_provider`, and pas
 
 **Negative:**
 
-- Provider quirks still leak: each `_call_*` method has its own retry policy (currently a hand-rolled `time.sleep(5)` + recursive call on rate-limit), its own error branching, and its own response-parsing path. Code duplication is real and is the target of ROADMAP M2.
+- Provider quirks still leak: each `_call_*` method still has its own error branching and response-parsing path. M2 replaced the previous hand-rolled `time.sleep(5)` + recursive-call rate-limit handler with a shared `tenacity`-based retry decorator (`_RETRY_LLM` at `modules/llm_interface.py:53-68`) that wraps every `_call_*` method, bounds attempts to 5, and retries only on typed transient SDK exceptions. The remaining `_call_*`-per-shape duplication (PDF vs images vs plain text) is what the future provider-strategy work would address.
 - The `supports_native_pdf()` capability check is a single bit. If a future provider supports images but not PDFs, or PDFs but not images, the abstraction breaks. This is acceptable today because the only two providers split cleanly: Anthropic supports both, OpenAI supports neither.
-- JSON-fence-stripping logic is repeated three times (`generate_structured_*` methods each have their own). A shared `_extract_json_from_response` helper is on the M2 punch list.
+- JSON-fence-stripping logic was repeated three times (`generate_structured_*` methods each had their own); M2 collapsed them into the shared `_extract_json_from_response` helper.
 - Adding a third provider (e.g., Gemini, local LLaMA) is invasive — it requires a new `_call_*` method, a new branch in `__init__`, and updating `supports_native_pdf` to be more granular. The current shape resists multi-provider growth past two.
 
 **Out of scope today, deferred to ROADMAP "Elevate" entries:**

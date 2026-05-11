@@ -65,6 +65,6 @@ The Docker build uses `frontend/Dockerfile` (multi-stage: Vite build → nginx s
 - `frontend/src/api/client.ts` — axios + TanStack Query setup.
 - `frontend/src/pages/` — page components (`HomePage.tsx`, `UploadPage.tsx`, `ReviewPage.tsx`, `PromptsPage.tsx`).
 - `frontend/Dockerfile` + `frontend/nginx.conf` — production static serve.
-- `backend/main.py:52-63` — CORS origins for the dev and Docker frontends.
+- `backend/main.py:64-73` — CORS middleware; `allow_origins=CORS_ALLOWED_ORIGINS` is sourced from `config.settings.CORS_ALLOWED_ORIGINS` (env-driven, with sensible local-dev defaults) per M3 config centralization.
 - ROADMAP § Milestone 7 — frontend test infrastructure (Vitest + React Testing Library) and `ReviewPage.tsx` split.
 - `learning-docs/07-vitest-react-testing-library.md` — concept doc on the upcoming testing approach.
