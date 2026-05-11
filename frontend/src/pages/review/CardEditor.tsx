@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { Card, RejectionType } from '../../types';
 import { renderWithImages } from './renderWithImages';
 import { ExplainPanel } from './ExplainPanel';
+import { RelatedPapersChip } from './RelatedPapersChip';
 
 // Single-card editor. Owns the local "is editing / is rejecting" UI state and
 // the draft text/reason values; flushes changes upward through the callbacks.
@@ -187,6 +188,15 @@ export function CardEditor({ card, sessionId, paperId = null, onApprove, onRejec
             cardFront={card.front}
             cardBack={card.back}
             paperId={paperId}
+          />
+
+          {/* R4: per-card "Find related papers" affordance. Scope is
+              always cross-library (top-3 papers across the whole
+              corpus), so no paperId prop. Sibling of ExplainPanel —
+              both hidden in edit/reject modes for the same reason. */}
+          <RelatedPapersChip
+            cardFront={card.front}
+            cardBack={card.back}
           />
         </>
       )}

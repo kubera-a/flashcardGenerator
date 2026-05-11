@@ -199,3 +199,28 @@ export interface RAGQueryRequest {
   paper_id?: number | null;
   top_k?: number | null;
 }
+
+// Find-related-papers (R4) — body + response for POST /api/v1/papers/related.
+// Mirror of backend/db/schemas.py RelatedPapersRequest / RelatedPaperItem /
+// RelatedPapersResponse. Surfaces the per-card "what else is relevant?"
+// affordance without committing to the full inter-paper concept graph
+// (deferred to v1.5).
+export interface RelatedPapersRequest {
+  query: string;
+  top_k?: number | null;
+}
+
+export interface RelatedPaperItem {
+  paper_id: number;
+  title: string;
+  authors: string | null;
+  year: number | null;
+  score: number;
+  best_chunk_id: number;
+  page_start: number | null;
+  snippet: string;
+}
+
+export interface RelatedPapersResponse {
+  items: RelatedPaperItem[];
+}

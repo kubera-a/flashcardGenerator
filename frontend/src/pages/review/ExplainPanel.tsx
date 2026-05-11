@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ragApi } from '../../api/client';
+import { TOP_K_EXPLAIN } from '../../api/rag-config';
 import { FatalStreamError, streamRagQuery } from '../../api/rag-stream';
 import type { RAGAnswer, RAGCitation } from '../../types';
 import { ErrorBanner } from '../../components/ErrorBanner';
@@ -77,7 +78,7 @@ export function ExplainPanel({
       const resp = await ragApi.query({
         query: queryText,
         paper_id: paperId,
-        top_k: 3,
+        top_k: TOP_K_EXPLAIN,
       });
       if (!isActive()) return;
       const ans = resp.data as RAGAnswer;
@@ -106,7 +107,7 @@ export function ExplainPanel({
 
     try {
       await streamRagQuery(
-        { query: queryText, paper_id: paperId, top_k: 3 },
+        { query: queryText, paper_id: paperId, top_k: TOP_K_EXPLAIN },
         {
           onRetrieved: () => {
             if (isActive()) setRetrievedReady(true);

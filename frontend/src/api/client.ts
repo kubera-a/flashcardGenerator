@@ -150,6 +150,12 @@ export interface PaperMetadataInput {
   source?: string;
 }
 
+// R4: find-related-papers request body (mirrors backend RelatedPapersRequest).
+export interface RelatedPapersBody {
+  query: string;
+  top_k?: number | null;
+}
+
 export const papersApi = {
   // PDF or .bib file upload — backend sniffs by content-type/suffix.
   upload: async (file: File) => {
@@ -175,6 +181,11 @@ export const papersApi = {
   list: (params: PapersListParams = {}) => api.get('/papers/', { params }),
   get: (id: number) => api.get(`/papers/${id}`),
   delete: (id: number) => api.delete(`/papers/${id}`),
+  // R4 — Find related papers (per-card affordance).
+  // Body: {query, top_k?}. Response: {items: RelatedPaperItem[]}.
+  // Backend default top_k=3 (mirrors Explain's single-paper top_k).
+  findRelated: (body: RelatedPapersBody) =>
+    api.post('/papers/related', body),
 };
 
 // RAG API (R2) — non-streaming surface. The streaming variant ships

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { streamRagQuery } from '../api/rag-stream';
-import type { RAGCitation } from '../types';
+import { ragApi } from '../api/client';
+import { TOP_K_ASK_LIBRARY } from '../api/rag-config';
+import { FatalStreamError, streamRagQuery } from '../api/rag-stream';
+import type { RAGAnswer, RAGCitation } from '../types';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { CitationPanel } from '../components/CitationPanel';
 
@@ -62,6 +64,26 @@ export default function AskLibraryPage() {
     }
   }, []);
 
+  const runFallbackJsonQuery = useCallback(
+    async (query: string, isActive: () => boolean) => {
+      // R4 (CRITIQUE-r3.md #6) — parity with ExplainPanel: when the
+      // SSE stream can't open (proxy strips text/event-stream, server
+      // is degraded, etc.), fall back to the R2 JSON endpoint. The
+      // user gets a one-shot answer instead of a generic "stream
+      // failed" banner that Regenerate would just re-fail on.
+      const resp = await ragApi.query({
+        query,
+        paper_id: null,
+        top_k: TOP_K_ASK_LIBRARY,
+      });
+      if (!isActive()) return;
+      const ans = resp.data as RAGAnswer;
+      setAnswerText(ans.answer);
+      setCitations(ans.citations);
+    },
+    [],
+  );
+
   const runStream = useCallback(
     async (query: string) => {
       cancelInFlight();
@@ -84,7 +106,7 @@ export default function AskLibraryPage() {
         // No paper_id → cross-library retrieval. top_k=8 per
         // RAG-DECISIONS.md §1 (Ask Library default).
         await streamRagQuery(
-          { query, paper_id: null, top_k: 8 },
+          { query, paper_id: null, top_k: TOP_K_ASK_LIBRARY },
           {
             onRetrieved: () => {
               if (isActive()) setRetrievedReady(true);
@@ -108,28 +130,44 @@ export default function AskLibraryPage() {
           ac.signal,
         );
       } catch (err) {
-        // Ask Library doesn't have a JSON fallback (R3 ships streaming
-        // as the only path for /ask). Surface the connection failure
-        // as an error banner; Regenerate reissues.
+        // R4 (CRITIQUE-r3.md #6) — mirror ExplainPanel's fallback path.
+        //
+        // If the stream rejected because it could never open (proxy
+        // strips text/event-stream, network hostile to SSE), the R2
+        // JSON endpoint usually still works. Show the user a one-shot
+        // answer rather than a "RAG stream failed" banner that
+        // Regenerate would just re-fail on.
         //
         // CRITIQUE-r3.md #3 — if we're no longer the active stream
-        // (a Regenerate took over), skip ALL state mutations. Otherwise
-        // we'd race with the new run and produce isPending strobing.
+        // (a Regenerate took over), skip ALL state mutations.
         if (!isActive()) return;
         if (ac.signal.aborted) {
           setIsPending(false);
           return;
         }
-        const message =
-          err instanceof Error && err.message
-            ? err.message
-            : 'Failed to open stream. Please try again.';
-        setStreamError(message);
-        setIsPending(false);
-        abortRef.current = null;
+        const isFatal = err instanceof FatalStreamError;
+        try {
+          await runFallbackJsonQuery(query, isActive);
+        } catch (jsonErr) {
+          // Both paths failed — surface the JSON error (it carries the
+          // structured `detail` from FastAPI). The FatalStreamError is
+          // logged but not displayed; the JSON error is more actionable.
+          if (isFatal) {
+            console.warn(
+              'Ask Library: stream open failed; JSON fallback also failed',
+              err,
+            );
+          }
+          if (isActive()) setStreamError(getErrorMessage(jsonErr));
+        } finally {
+          if (isActive()) {
+            setIsPending(false);
+            abortRef.current = null;
+          }
+        }
       }
     },
-    [cancelInFlight],
+    [cancelInFlight, runFallbackJsonQuery],
   );
 
   // Cancel any in-flight stream on unmount.
@@ -295,4 +333,24 @@ export default function AskLibraryPage() {
       )}
     </div>
   );
+}
+
+// Axios errors carry a `response.data.detail` field that FastAPI emits
+// for validation errors and the 502 hallucinated-citation case. Fall
+// back to `Error.message` then to a generic string. Same shape as
+// ExplainPanel's helper — duplicated rather than shared because the
+// two pages already differ in import surface; if a third caller needs
+// it, hoist to `frontend/src/api/errors.ts`.
+function getErrorMessage(err: unknown): string {
+  const maybeAxios = err as
+    | { response?: { data?: { detail?: string } } }
+    | undefined;
+  const detail = maybeAxios?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.length > 0) {
+    return detail;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return 'Failed to get an answer. Please try again.';
 }

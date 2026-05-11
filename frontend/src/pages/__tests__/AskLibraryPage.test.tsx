@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
-import { renderWithProvidersAndUser } from '../../test/render-with-providers';
+import { renderWithProvidersAndUser, mockAxiosResponse } from '../../test/render-with-providers';
 import { makeStreamScript } from '../../test/stream-script';
 import AskLibraryPage from '../AskLibraryPage';
 
@@ -15,7 +15,16 @@ vi.mock('../../api/rag-stream', async () => {
   };
 });
 
-import { streamRagQuery } from '../../api/rag-stream';
+// R4 (CRITIQUE-r3.md #6) — AskLibrary now falls back to the JSON
+// endpoint when the SSE stream can't open. Mock both surfaces.
+vi.mock('../../api/client', () => ({
+  ragApi: {
+    query: vi.fn(),
+  },
+}));
+
+import { streamRagQuery, FatalStreamError } from '../../api/rag-stream';
+import { ragApi } from '../../api/client';
 
 // CRITIQUE-r3.md #5 — `makeStreamScript` extracted to
 // `frontend/src/test/stream-script.ts` (was duplicated here and in
@@ -173,6 +182,43 @@ describe('AskLibraryPage', () => {
     const answer = await screen.findByText(/live region content/i);
     expect(answer).toHaveAttribute('aria-live', 'polite');
     expect(answer).toHaveAttribute('aria-atomic', 'false');
+  });
+
+  // R4 (CRITIQUE-r3.md #6) — Ask Library now mirrors ExplainPanel's
+  // stream-then-JSON fallback ladder. The asymmetry the R3 reviewer
+  // flagged ("Ask Library is stuck on networks that strip
+  // text/event-stream") is gone: the user gets a one-shot answer
+  // from /rag/query instead of a generic "stream failed" banner that
+  // Regenerate would just re-fail on.
+  it('falls back to the JSON endpoint when the stream cannot open', async () => {
+    vi.mocked(streamRagQuery).mockRejectedValueOnce(
+      new FatalStreamError('RAG stream failed: 500 Server Error'),
+    );
+    vi.mocked(ragApi.query).mockResolvedValueOnce(
+      mockAxiosResponse({
+        answer: 'JSON-path answer from Ask Library fallback.',
+        citations: [
+          { chunk_id: 7, paper_id: 42, page: 4, quote: 'fallback q' },
+        ],
+      }),
+    );
+
+    const { user } = renderWithProvidersAndUser(<AskLibraryPage />);
+    await user.type(screen.getByLabelText(/^question$/i), 'What is X?');
+    await user.click(screen.getByRole('button', { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(streamRagQuery).toHaveBeenCalled();
+      expect(ragApi.query).toHaveBeenCalledWith({
+        query: 'What is X?',
+        paper_id: null,
+        top_k: 8,
+      });
+    });
+
+    expect(
+      await screen.findByText(/json-path answer from ask library fallback/i),
+    ).toBeInTheDocument();
   });
 
   // CRITIQUE-r3.md #11 — when AskLibraryPage unmounts mid-stream the
