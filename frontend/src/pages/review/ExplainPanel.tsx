@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ragApi } from '../../api/client';
+import { getErrorMessage } from '../../api/errors';
 import { TOP_K_EXPLAIN } from '../../api/rag-config';
 import { FatalStreamError, streamRagQuery } from '../../api/rag-stream';
 import type { RAGAnswer, RAGCitation } from '../../types';
@@ -161,7 +162,13 @@ export function ExplainPanel({
         if (isFatal) {
           console.warn('Stream open failed; JSON fallback also failed', err);
         }
-        if (isActive()) setStreamError(getErrorMessage(jsonErr));
+        if (isActive())
+          setStreamError(
+            getErrorMessage(
+              jsonErr,
+              'Failed to generate explanation. Please try again.',
+            ),
+          );
       } finally {
         if (isActive()) {
           setIsPending(false);
@@ -300,20 +307,7 @@ export function ExplainPanel({
   );
 }
 
-// `error` from the JSON fallback is `unknown`. Axios errors carry a
-// `response.data.detail` field that the FastAPI handler emits (the
-// stable contract from R2). Fall back to `Error.message` then to a
-// generic string.
-function getErrorMessage(err: unknown): string {
-  const maybeAxios = err as
-    | { response?: { data?: { detail?: string } } }
-    | undefined;
-  const detail = maybeAxios?.response?.data?.detail;
-  if (typeof detail === 'string' && detail.length > 0) {
-    return detail;
-  }
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  return 'Failed to generate explanation. Please try again.';
-}
+// `getErrorMessage` lives in `frontend/src/api/errors.ts` (R4 simplify
+// pass) — one extractor, three callers (ExplainPanel, AskLibraryPage,
+// RelatedPapersChip). Each page passes the appropriate fallback string
+// when the error has no `response.data.detail` and no `.message`.

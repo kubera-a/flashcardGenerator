@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { papersApi, type RelatedPapersBody } from '../../api/client';
+import { getErrorMessage } from '../../api/errors';
 import { TOP_K_RELATED_PAPERS } from '../../api/rag-config';
 import type { RelatedPaperItem, RelatedPapersResponse } from '../../types';
 import { ErrorBanner } from '../../components/ErrorBanner';
@@ -96,7 +97,10 @@ export function RelatedPapersChip({
           {mutation.isError && (
             <>
               <ErrorBanner
-                message={getErrorMessage(mutation.error)}
+                message={getErrorMessage(
+                  mutation.error,
+                  'Failed to find related papers. Please try again.',
+                )}
                 variant="error"
               />
               <button
@@ -167,20 +171,5 @@ export function RelatedPapersChip({
   );
 }
 
-// Axios errors carry a `response.data.detail` field that FastAPI emits
-// for validation errors. Same shape as the helpers in ExplainPanel /
-// AskLibraryPage — see comment on AskLibraryPage.getErrorMessage for
-// the why-not-hoist rationale.
-function getErrorMessage(err: unknown): string {
-  const maybeAxios = err as
-    | { response?: { data?: { detail?: string } } }
-    | undefined;
-  const detail = maybeAxios?.response?.data?.detail;
-  if (typeof detail === 'string' && detail.length > 0) {
-    return detail;
-  }
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  return 'Failed to find related papers. Please try again.';
-}
+// `getErrorMessage` lives in `frontend/src/api/errors.ts` — extracted
+// in R4's simplify pass once this component became the third caller.

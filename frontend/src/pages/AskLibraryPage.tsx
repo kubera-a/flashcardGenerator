@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ragApi } from '../api/client';
+import { getErrorMessage } from '../api/errors';
 import { TOP_K_ASK_LIBRARY } from '../api/rag-config';
 import { FatalStreamError, streamRagQuery } from '../api/rag-stream';
 import type { RAGAnswer, RAGCitation } from '../types';
@@ -158,7 +159,13 @@ export default function AskLibraryPage() {
               err,
             );
           }
-          if (isActive()) setStreamError(getErrorMessage(jsonErr));
+          if (isActive())
+            setStreamError(
+              getErrorMessage(
+                jsonErr,
+                'Failed to get an answer. Please try again.',
+              ),
+            );
         } finally {
           if (isActive()) {
             setIsPending(false);
@@ -335,22 +342,6 @@ export default function AskLibraryPage() {
   );
 }
 
-// Axios errors carry a `response.data.detail` field that FastAPI emits
-// for validation errors and the 502 hallucinated-citation case. Fall
-// back to `Error.message` then to a generic string. Same shape as
-// ExplainPanel's helper — duplicated rather than shared because the
-// two pages already differ in import surface; if a third caller needs
-// it, hoist to `frontend/src/api/errors.ts`.
-function getErrorMessage(err: unknown): string {
-  const maybeAxios = err as
-    | { response?: { data?: { detail?: string } } }
-    | undefined;
-  const detail = maybeAxios?.response?.data?.detail;
-  if (typeof detail === 'string' && detail.length > 0) {
-    return detail;
-  }
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  return 'Failed to get an answer. Please try again.';
-}
+// `getErrorMessage` now lives in `frontend/src/api/errors.ts` — see
+// the comment block at the top of the file. The hoist landed in R4's
+// simplify pass once RelatedPapersChip needed the third copy.
