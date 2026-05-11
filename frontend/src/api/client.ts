@@ -129,3 +129,50 @@ export const imagesApi = {
   getOriginalImageUrl: (sessionId: number, filename: string) =>
     `${API_BASE_URL}/images/${sessionId}/original/${encodeURIComponent(filename)}`,
 };
+
+// Papers API (R1) — library/ingestion surface backing the /library page.
+//
+// The unified `upload` accepts any file the backend supports (PDF, .bib);
+// the backend sniffs by Content-Type/filename suffix. `uploadBib` is a
+// convenience wrapper for the textarea path on LibraryPage that lets the
+// user paste raw BibTeX without producing a local file first.
+export interface PapersListParams {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  source?: string;
+}
+
+export interface PaperMetadataInput {
+  title: string;
+  authors?: string;
+  year?: number;
+  source?: string;
+}
+
+export const papersApi = {
+  // PDF or .bib file upload — backend sniffs by content-type/suffix.
+  upload: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return api.post('/papers/', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
+  // .bib pasted as text — packaged as a `library.bib` File for the
+  // multipart endpoint. Keeps a single upload code path on the server.
+  uploadBib: async (bibText: string) => {
+    const blob = new Blob([bibText], { type: 'text/x-bibtex' });
+    const fd = new FormData();
+    fd.append('file', new File([blob], 'library.bib', { type: 'text/x-bibtex' }));
+    return api.post('/papers/', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
+  // JSON metadata-only create — no file, no chunks.
+  createFromMetadata: (meta: PaperMetadataInput) =>
+    api.post('/papers/', meta),
+  list: (params: PapersListParams = {}) => api.get('/papers/', { params }),
+  get: (id: number) => api.get(`/papers/${id}`),
+  delete: (id: number) => api.delete(`/papers/${id}`),
+};

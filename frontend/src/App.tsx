@@ -4,6 +4,7 @@ import HomePage from './pages/HomePage';
 import UploadPage from './pages/UploadPage';
 import ReviewPage from './pages/ReviewPage';
 import PromptsPage from './pages/PromptsPage';
+import LibraryPage from './pages/LibraryPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './App.css';
 
@@ -38,6 +39,7 @@ function Layout() {
         <div className="nav-links">
           <NavLink to="/">Sessions</NavLink>
           <NavLink to="/upload">Upload</NavLink>
+          <NavLink to="/library">Library</NavLink>
           <NavLink to="/prompts">Prompts</NavLink>
         </div>
       </nav>
@@ -58,6 +60,10 @@ function Layout() {
           <Route
             path="/prompts"
             element={<ErrorBoundary><PromptsPage /></ErrorBoundary>}
+          />
+          <Route
+            path="/library"
+            element={<ErrorBoundary><LibraryPage /></ErrorBoundary>}
           />
         </Routes>
       </main>
