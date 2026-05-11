@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { ragApi } from '../../api/client';
 import type { RAGAnswer, RAGCitation } from '../../types';
@@ -76,6 +76,14 @@ export function ExplainPanel({
     askRag();
   };
 
+  // CRITIQUE-r2-cycle2.md #3 — memoise the citation-close handler so
+  // CitationPanel's keydown/mousedown useEffects don't re-attach
+  // document listeners on every ExplainPanel render. `setSelectedCitation`
+  // from useState is stable across renders so the empty deps are correct.
+  const handleCloseCitation = useCallback(() => {
+    setSelectedCitation(null);
+  }, []);
+
   return (
     <div className="explain-panel">
       <button
@@ -145,7 +153,7 @@ export function ExplainPanel({
           {selectedCitation && (
             <CitationPanel
               citation={selectedCitation}
-              onClose={() => setSelectedCitation(null)}
+              onClose={handleCloseCitation}
             />
           )}
         </div>
@@ -199,12 +207,15 @@ function CitationPanel({ citation, onClose }: CitationPanelProps) {
     return () => document.removeEventListener('mousedown', onClick);
   }, [onClose]);
 
-  // Focus the close button on open so keyboard users have a clear
-  // initial focus target and can hit Enter to dismiss without
-  // reaching for Escape.
+  // Focus the close button when the panel opens AND when the user
+  // switches to a different citation while the panel is still
+  // mounted. CRITIQUE-r2-cycle2.md #2 — the previous empty deps array
+  // only fired on first mount; chip-switches kept focus on whatever
+  // chip the user just clicked. Depending on `citation` re-runs the
+  // effect on every chip change.
   useEffect(() => {
     closeBtnRef.current?.focus();
-  }, []);
+  }, [citation]);
 
   return (
     <aside

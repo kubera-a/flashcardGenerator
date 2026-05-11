@@ -68,7 +68,15 @@ DEFAULT_TOP_K_CROSS_LIBRARY = 8
 # `test_paper_id_overfetch_pulls_enough_chunks` test if the multiplier
 # changes.
 PAPER_ID_OVERFETCH_MULTIPLIER = 20
-PAPER_ID_OVERFETCH_MAX = 200
+# Cap calibrated so the multiplier holds at the upper bound of valid
+# `top_k`. The route layer caps `top_k` at 20 (`_MAX_TOP_K` in
+# backend/api/v1/rag.py), so `20 * PAPER_ID_OVERFETCH_MULTIPLIER = 400`
+# is the largest knn_k the service will ever request from vec0. Setting
+# PAPER_ID_OVERFETCH_MAX below 400 would silently degrade the effective
+# multiplier at top_k=20 — see CRITIQUE-r2-cycle2.md #5. Flat-KNN over
+# a v1-scale (≤ 50K-chunk) corpus at k=400 is still single-digit
+# milliseconds, so the raised cap has no perf cost.
+PAPER_ID_OVERFETCH_MAX = 400
 
 
 class CitationHallucinationError(Exception):

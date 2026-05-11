@@ -278,7 +278,7 @@ GOLDEN_QUERIES: list[dict] = [
         "query": "What subword tokenization scheme does BERT use?",
         "expected_chunk_id": 7,
     },
-    # ---- Adversarial queries (CRITIQUE-r2.md #5) ----
+    # ---- Adversarial queries (CRITIQUE-r2.md #5 + CRITIQUE-r2-cycle2.md #1) ----
     #
     # The 5 queries above share ≥ 2 distinctive keywords with their
     # expected chunk; the keyword-basis embedding aces them trivially.
@@ -289,14 +289,19 @@ GOLDEN_QUERIES: list[dict] = [
     #   - distractor: target keyword overlaps with multiple chunks
     #   - intra-paper ambiguous: target is one of two same-paper
     #     candidates, distinguished by a specific phrase
-    #   - paraphrase: zero literal keyword overlap with target
+    #   - paraphrase: TRUE zero literal keyword overlap with target
+    #     (verified by `_tokenise` returning disjoint token sets)
     #
-    # The recall bar was held at 70% because the keyword-basis
-    # embedder still gets the distractor and intra-paper cases via
-    # token overlap on the *distinctive* keywords ("training stability",
-    # "residual" / "flattened", "linear projection"). The paraphrase
-    # is expected to MISS under the keyword stub; when real OpenAI
-    # embeddings replace the stub, recalibrate the bar upward.
+    # Recall bar dropped from 70% → 60% after Cycle 2 measurement: the
+    # original Cycle-1 "paraphrase" query (`secondary objective ...
+    # consecutive sentences`) still shared `secondary` + `sentences`
+    # with chunk 6 under bag-of-words, so the keyword stub aced it
+    # trivially at 100%. The replacement below has true zero literal
+    # overlap and is therefore EXPECTED TO MISS under the keyword
+    # embedder. 5/8 easy + 2/8 distractor hits = 7/8 = 87.5%, so the
+    # 60% bar still catches a regression where retrieval starts
+    # missing the easy queries too. When real text-embedding-3-small
+    # replaces the stub, recalibrate the bar upward.
     {
         # Distractor case — chunk 4 is the only one that discusses
         # training stability via residual + Pre-LN. Other chunks
@@ -312,12 +317,19 @@ GOLDEN_QUERIES: list[dict] = [
         "expected_chunk_id": 10,
     },
     {
-        # Paraphrase — zero literal keyword overlap with chunk 6
-        # (next-sentence-prediction). Under the keyword-basis
-        # embedding this is expected to miss; under real
-        # text-embedding-3-small the semantic similarity should be
-        # high enough to surface chunk 6.
-        "query": "What secondary objective trains the model to recognise consecutive sentences?",
+        # TRUE paraphrase — zero literal keyword overlap with chunk 6
+        # (next-sentence-prediction). Verified against chunk 6 tokens:
+        # `next`, `sentence(s)`, `prediction`, `secondary`,
+        # `pretraining`, `task`, `bert`, `classifies`, `whether`,
+        # `input`, `appeared`, `consecutively`, `source`, `corpus`,
+        # `later`, `work`, `showed`, `contributes`, `less`, `than`,
+        # `masked`, `language`, `modeling`. The query below shares
+        # NONE of these (only the function-word "model" appears,
+        # which is below the length-4 filter as just "model" vs.
+        # chunk 6's "modeling" — different stems). Expected to MISS
+        # under keyword-basis embedding; semantic embedder would
+        # surface chunk 6 via the conceptual overlap.
+        "query": "Which auxiliary goal involves judging if two passages follow each other?",
         "expected_chunk_id": 6,
     },
 ]
