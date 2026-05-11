@@ -29,22 +29,20 @@ A common failure mode for new contributors: they read `_call_anthropic_with_pdf`
 
 Triggered when `session.llm_provider == 'anthropic'` and `metadata.use_native_pdf == True` (the default).
 
-Code path: `session_service._process_with_native_pdf` → `LLMInterface.generate_structured_from_pdf` (line 361) → `_call_anthropic_with_pdf` (line 230).
+Code path: `session_service._process_with_native_pdf` → `LLMInterface.generate_structured_from_pdf` (line 470) → `_call_anthropic_with_pdf` (line 347).
 
 What happens to the PDF:
 
 ```python
-# llm_interface.py:216
+# llm_interface.py:334
 def _encode_pdf_to_base64(self, pdf_path: str | Path) -> str:
-    pdf_path = Path(pdf_path)
-    with open(pdf_path, "rb") as f:
-        return base64.standard_b64encode(f.read()).decode("utf-8")
+    return base64.standard_b64encode(Path(pdf_path).read_bytes()).decode("utf-8")
 ```
 
 The whole PDF is base64-encoded and sent as a `document` content block. Optionally, extracted images (via `pdf_image_extractor.py`) are appended as additional `image` blocks for visual grounding. Then a text block with the prompt:
 
 ```python
-# llm_interface.py:252-281
+# llm_interface.py:372-411
 content = [
     {
         "type": "document",
@@ -64,14 +62,16 @@ if images:
 content.append({"type": "text", "text": prompt})
 
 response = self.client.messages.create(
-    model=params.get("model", "claude-sonnet-4-5-20250514"),
+    model=params["model"],
     system=system_prompt,
     messages=[{"role": "user", "content": content}],
-    temperature=params.get("temperature", 0.3),
-    max_tokens=params.get("max_tokens", 4096),
-    timeout=httpx.Timeout(600.0, connect=5.0),
+    temperature=params["temperature"],
+    max_tokens=params["max_tokens"],
+    timeout=_LLM_TIMEOUT,
 )
 ```
+
+Post-M3 note: the per-call `.get("model", "claude-sonnet-4-5-...")` fallbacks were removed in favour of `params["model"]` once defaults moved into `config/settings.py:LLM_CONFIG`. The same change replaced inline `httpx.Timeout(600.0, connect=5.0)` constructions with the module-level `_LLM_TIMEOUT` sourced from `LLM_REQUEST_TIMEOUT_SECONDS` / `LLM_CONNECT_TIMEOUT_SECONDS`. If you see a `params.get("model", ...)` in a search hit, you're looking at git history, not current code.
 
 **Trade-offs vs text extraction:**
 
@@ -80,7 +80,7 @@ response = self.client.messages.create(
 - Con: Hard limit at 100 pages and 32MB per request (Anthropic's limit; documented in README.md).
 - Con: Higher token cost — each PDF page is roughly 1,500-3,000 tokens depending on content density.
 
-The selected pages (`page_indices`) parameter is currently a no-op for native PDF — Claude sees the whole PDF either way. The `pass` statement at line 351 of `llm_interface.py` is a known limitation: only text-extraction path can pre-filter pages.
+The selected pages (`page_indices`) parameter is currently a no-op for native PDF — Claude sees the whole PDF either way. The `pass` statement at line 460 of `llm_interface.py` is a known limitation: only text-extraction path can pre-filter pages.
 
 ---
 
@@ -88,14 +88,12 @@ The selected pages (`page_indices`) parameter is currently a no-op for native PD
 
 Triggered when `session.llm_provider == 'openai'`, OR when `use_native_pdf=False` was set on the session metadata.
 
-Code path: `session_service._process_with_text_extraction` → `LLMInterface.generate_from_pdf` (line 303) → `PDFProcessor.process_pdf` → `LLMInterface._call_openai`.
+Code path: `session_service._process_with_text_extraction` → `LLMInterface.generate_from_pdf` (line 414) → `PDFProcessor.process_pdf` → `LLMInterface._call_openai`.
 
 What happens to the PDF:
 
 ```python
-# llm_interface.py:340-359 (the "else" branch)
-from modules.pdf_processor import PDFProcessor   # inline import — M2 will move to top
-
+# llm_interface.py:451-468 (the "else" branch)
 processor = PDFProcessor()
 chunks, metadata = processor.process_pdf(str(pdf_path))
 combined_text = "\n\n".join(chunks)
@@ -103,14 +101,16 @@ enhanced_prompt = f"{prompt}\n\nDocument content:\n{combined_text}"
 return self.generate_completion(enhanced_prompt, system_prompt, **kwargs)
 ```
 
-The PDF is parsed by `pdfminer.six`/`PyPDF2` (whichever `PDFProcessor` chooses), broken into chunks of `CHUNK_SIZE = 12000` characters (`config/settings.py` line 84), joined with double-newlines, and stuffed into the user prompt. OpenAI sees only text.
+The PDF is parsed by `pdfminer.six`/`PyPDF2` (whichever `PDFProcessor` chooses), broken into chunks of `CHUNK_SIZE = 12000` characters (`config/settings.py:128`), joined with double-newlines, and stuffed into the user prompt. OpenAI sees only text.
+
+(Note: the inline `from modules.pdf_processor import PDFProcessor` that used to live inside this branch was lifted to a module-level import during M2 — `modules/llm_interface.py:33`.)
 
 **Trade-offs:**
 
 - Pro: Works with any LLM, including providers that don't support documents natively.
 - Pro: Cheaper — OpenAI's GPT-4 charges by token, not by page.
 - Con: Loses figures, tables, equations, layout. PDFs heavy on diagrams generate poor cards.
-- Con: The `chunks, metadata = processor.process_pdf(...)` chunking is approximate w.r.t. pages — the comment at line 350 says "page_indices specified, filter chunks (approximate by chunk index)" but the filtering is currently a `pass`. This is technical debt.
+- Con: The `chunks, metadata = processor.process_pdf(...)` chunking is approximate w.r.t. pages — the comment at line 456 says "page_indices specified, filter chunks (approximate by chunk index)" but the filtering is currently a `pass`. This is technical debt.
 
 ---
 
@@ -118,7 +118,7 @@ The PDF is parsed by `pdfminer.six`/`PyPDF2` (whichever `PDFProcessor` chooses),
 
 Triggered by `POST /api/v1/sessions/upload-markdown-zip`. The user uploads a ZIP containing one or more `.md` files plus `.png`/`.jpg`/`.gif`/`.webp` images.
 
-Code path: `session_service.process_markdown_and_generate_cards` → `MarkdownProcessor.process_zip` → `LLMInterface.generate_structured_from_markdown` (line 522) → `_call_anthropic_with_images` (line 461).
+Code path: `session_service.process_markdown_and_generate_cards` → `MarkdownProcessor.process_zip` → `LLMInterface.generate_structured_from_markdown` (line 615) → `_call_anthropic_with_images` (line 559).
 
 What happens:
 
@@ -128,7 +128,7 @@ What happens:
 4. Each image path is encoded:
 
 ```python
-# llm_interface.py:436
+# llm_interface.py:537
 def _encode_image_to_base64(self, image_path: Path) -> tuple[str, str]:
     suffix = image_path.suffix.lower()
     media_types = {
@@ -139,15 +139,14 @@ def _encode_image_to_base64(self, image_path: Path) -> tuple[str, str]:
         ".webp": "image/webp",
     }
     media_type = media_types.get(suffix, "image/png")
-    with open(image_path, "rb") as f:
-        data = base64.standard_b64encode(f.read()).decode("utf-8")
+    data = base64.standard_b64encode(image_path.read_bytes()).decode("utf-8")
     return data, media_type
 ```
 
 5. Content blocks are images first, then text:
 
 ```python
-# llm_interface.py:483-500
+# llm_interface.py:586-603
 content = []
 for img_data, media_type in images:
     content.append({"type": "image", "source": {...}})
@@ -211,15 +210,15 @@ User uploads `chapter3.zip` containing `chapter3.md` and `figure_1.png`, `figure
 Now compare path A: same end state (cards in the DB), but:
 
 - A PDF document block instead of two image blocks.
-- The path-A LLM call has `model="claude-sonnet-4-5-20250514"` defaulted in `_call_anthropic_with_pdf` (line 285) vs `model="claude-sonnet-4-5-20250514"` in `_call_anthropic_with_images` (line 504). Same default but **different defaults in the code**, in different places — exactly the kind of drift M3 (config centralization) eliminates.
+- Both path-A `_call_anthropic_with_pdf` (line 404) and `_call_anthropic_with_images` (line 605) now read `model=params["model"]` with the default supplied by `config/settings.py:LLM_CONFIG` — the per-call literal defaults that used to live in each method (and were the M3-target drift hazard) were removed when config centralization landed.
 
 ---
 
 ## Common Mistakes
 
-- **Assuming `selected_pages` filters tokens in the native PDF path.** It doesn't — line 351 `pass` says so. Document this if you write tests.
+- **Assuming `selected_pages` filters tokens in the native PDF path.** It doesn't — line 460 `pass` says so. Document this if you write tests.
 - **Sending markdown via `_call_anthropic_with_pdf`.** Wastes tokens (markdown text gets put in a `document` block); sometimes silently truncated.
-- **Reading `_call_anthropic_with_images` and thinking it's the PDF-with-images path.** That's `_call_anthropic_with_pdf` (which optionally accepts images). The two functions are similar enough that the duplication-is-a-real-bug doc (next) explains why M2 will collapse them.
+- **Reading `_call_anthropic_with_images` and thinking it's the PDF-with-images path.** That's `_call_anthropic_with_pdf` (which optionally accepts images). The two functions are similar enough that the duplication-is-a-real-bug doc (next) explains why M2 kept them separate (collapsing them safely turned out to require a bigger refactor than M2 covered).
 - **Forgetting the markdown path is Anthropic-only.** Clicking "OpenAI" + uploading a markdown ZIP raises a `ValueError` deep in the LLM interface. The frontend should disable the option, but currently doesn't always.
 - **Treating chunks-by-character (`CHUNK_SIZE = 12000`) as chunks-by-token.** It's character-based. A page of dense text is roughly 4,000 characters and ~1,000 tokens — chunks are larger than they look.
 
@@ -233,10 +232,10 @@ Now compare path A: same end state (cards in the DB), but:
 
 Source files:
 
-- `modules/llm_interface.py:230-300` (`_call_anthropic_with_pdf`)
-- `modules/llm_interface.py:303-360` (`generate_from_pdf` dispatch)
-- `modules/llm_interface.py:436-460` (`_encode_image_to_base64`)
-- `modules/llm_interface.py:461-520` (`_call_anthropic_with_images`)
-- `modules/llm_interface.py:522-608` (`generate_structured_from_markdown`)
+- `modules/llm_interface.py:347-412` (`_call_anthropic_with_pdf`)
+- `modules/llm_interface.py:414-468` (`generate_from_pdf` dispatch)
+- `modules/llm_interface.py:537-557` (`_encode_image_to_base64`)
+- `modules/llm_interface.py:559-613` (`_call_anthropic_with_images`)
+- `modules/llm_interface.py:615-693` (`generate_structured_from_markdown`)
 - `modules/markdown_processor.py` (ZIP unpacking)
 - `modules/pdf_image_extractor.py` (PyMuPDF figure extraction)
