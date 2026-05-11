@@ -82,11 +82,39 @@ def test_embed_returns_vectors_in_order(monkeypatch):
     ei = EmbeddingInterface(provider="openai")
     result = ei.embed(["hello", "world"])
     assert result == [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    # Shape preservation — the interface must round-trip the SDK's per-vector
+    # length unchanged. The mocked vectors here are 3-dim for brevity;
+    # `test_embed_contract_dim_matches_config` below pins the 1536-dim
+    # production contract.
+    assert all(len(v) == 3 for v in result)
     fake_client.embeddings.create.assert_called_once()
     kwargs = fake_client.embeddings.create.call_args.kwargs
     assert kwargs["input"] == ["hello", "world"]
     assert kwargs["dimensions"] == 1536
     assert kwargs["model"] == "text-embedding-3-small"
+
+
+def test_embed_contract_dim_matches_config(monkeypatch):
+    """The dim of returned vectors matches `EMBEDDING_CONFIG['openai']['dimensions']`.
+
+    CRITIQUE-r0.md finding #6 — without this test, a future SDK change
+    or wrong-dim swap (e.g. Voyage at 1024) writing wrong-dim vectors
+    into the `chunk_embeddings` virtual table would only surface at
+    the DB layer with a confusing dim-mismatch error.
+    """
+    fake_client = MagicMock()
+    fake_client.embeddings.create.return_value = MagicMock(
+        data=[MagicMock(embedding=[0.1] * 1536)]
+    )
+    monkeypatch.setattr(
+        "modules.embedding_interface.openai.OpenAI", lambda **_kw: fake_client
+    )
+    ei = EmbeddingInterface(provider="openai")
+    result = ei.embed(["the production-shaped call"])
+    assert len(result) == 1
+    assert len(result[0]) == EMBEDDING_CONFIG["openai"]["dimensions"]
+    # Belt + suspenders against config drift: pin the v1 literal.
+    assert len(result[0]) == 1536
 
 
 def test_embed_retries_on_rate_limit_then_success(monkeypatch):

@@ -70,6 +70,10 @@ def db_engine():
     # in backend/db/database.py (kept inline here so a future test-only
     # engine swap doesn't silently drop the extension).
     event.listen(engine, "connect", _load_sqlite_vec_on_test_engine)
+    # Mirror the production FK-enforcement listener so test engines
+    # honour ON DELETE CASCADE / SET NULL the same way production does.
+    # See CRITIQUE-r0.md finding #1.
+    event.listen(engine, "connect", _enable_sqlite_fks_on_test_engine)
     Base.metadata.create_all(bind=engine)
     yield engine
     engine.dispose()
@@ -80,6 +84,18 @@ def _load_sqlite_vec_on_test_engine(dbapi_conn, _connection_record) -> None:
     dbapi_conn.enable_load_extension(True)
     sqlite_vec.load(dbapi_conn)
     dbapi_conn.enable_load_extension(False)
+
+
+def _enable_sqlite_fks_on_test_engine(dbapi_conn, _connection_record) -> None:
+    """Mirror of `backend.db.database._enable_sqlite_foreign_keys` for test engines.
+
+    Test engines created here must honour the schema's ON DELETE clauses
+    the same way production does — otherwise cascade/SET-NULL bugs land
+    in production unnoticed. See CRITIQUE-r0.md finding #1.
+    """
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA foreign_keys = ON")
+    cur.close()
 
 
 # ---------- sqlite-vec engine (session-scoped) ----------
@@ -106,6 +122,7 @@ def sqlite_vec_engine():
         poolclass=StaticPool,
     )
     event.listen(engine, "connect", _load_sqlite_vec_on_test_engine)
+    event.listen(engine, "connect", _enable_sqlite_fks_on_test_engine)
     yield engine
     engine.dispose()
 

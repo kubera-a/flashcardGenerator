@@ -9,6 +9,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
+from functools import cached_property
 from pathlib import Path
 
 import anthropic
@@ -216,32 +217,40 @@ class LLMInterface:
         )
         return response.choices[0].message.content
 
-    @property
+    @cached_property
     def _async_anthropic(self) -> AsyncAnthropic:
         """Lazy-init an `AsyncAnthropic` client for streaming.
 
-        Created on first access (so non-streaming tests don't pay the
-        cost) and cached on the instance. Mirrors the sync `Anthropic`
-        client config (api key + base url come from env via the SDK).
-        """
-        cached = getattr(self, "__async_anthropic", None)
-        if cached is None:
-            cached = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
-            self.__async_anthropic = cached
-        return cached
+        `cached_property` stores the value on the instance dict under
+        the *exact* attribute name `_async_anthropic` on first access;
+        subsequent accesses skip the descriptor and read the cached
+        value directly. This replaces the previous manual
+        ``getattr(self, "__async_anthropic", ...)`` dance, which
+        triggered Python name mangling to ``_LLMInterface__async_anthropic``
+        — subtle and surprising for subclasses and reflection.
 
-    @property
+        Client-level ``timeout`` is set here in addition to the per-call
+        ``timeout=`` kwarg in ``_open_anthropic_stream``. Both layers are
+        useful: per-call wins when both are present (and is the right
+        place for the bound), but the client-level default catches
+        future call-sites that forget to pass the kwarg.
+
+        See CRITIQUE-r0.md findings #3 (timeout) and #5 (cached_property).
+        """
+        return AsyncAnthropic(api_key=ANTHROPIC_API_KEY, timeout=_LLM_TIMEOUT)
+
+    @cached_property
     def _async_openai(self) -> openai.AsyncOpenAI:
         """Lazy-init an `AsyncOpenAI` client for streaming.
 
-        Same lazy-cache pattern as `_async_anthropic` — keeps cost off
-        the sync code paths that don't need an event loop.
+        Same `cached_property` pattern as `_async_anthropic`. Client-level
+        ``timeout`` is essential here because the OpenAI streaming open
+        was previously without any timeout boundary — a stalled connection
+        could hang a FastAPI worker indefinitely (R3 SSE-route territory).
+
+        See CRITIQUE-r0.md findings #3 (timeout) and #5 (cached_property).
         """
-        cached = getattr(self, "__async_openai", None)
-        if cached is None:
-            cached = openai.AsyncOpenAI(api_key=OPENAI_API_KEY)
-            self.__async_openai = cached
-        return cached
+        return openai.AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=_LLM_TIMEOUT)
 
     @_RETRY_LLM
     def _call_anthropic(self, prompt: str, system_prompt: str, **kwargs) -> str:
@@ -421,6 +430,11 @@ class LLMInterface:
             temperature=params["temperature"],
             max_tokens=params["max_tokens"],
             stream=True,
+            # Per-call timeout in addition to the client-level default
+            # set on `self._async_openai`. Without it, a stalled
+            # connection (no bytes from the server) hangs the worker
+            # until process restart. See CRITIQUE-r0.md finding #3.
+            timeout=_LLM_TIMEOUT,
         )
 
     def generate_structured_output(

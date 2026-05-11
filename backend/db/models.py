@@ -1,12 +1,13 @@
 """SQLAlchemy ORM models for the flashcard generator."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum as PyEnum
 from typing import Optional
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -15,6 +16,13 @@ from sqlalchemy import (
     Text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def _utc_now() -> datetime:
+    """Timezone-aware UTC `now()` — replaces `datetime.utcnow` (deprecated in
+    Python 3.12). Used as the `default=` / `onupdate=` callable on every
+    new R0 timestamp column. See CRITIQUE-r0.md finding #7."""
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -214,9 +222,15 @@ class Paper(Base):
     source_session_id: Mapped[int | None] = mapped_column(
         ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    # Timezone-aware UTC. `_utc_now` replaces `datetime.utcnow` (deprecated
+    # in Py 3.12) — see CRITIQUE-r0.md finding #7. Storage is
+    # `DateTime(timezone=True)` so the TZ-info survives round-trip in
+    # backends that preserve it (SQLite stores as ISO-8601 string).
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
     )
 
     # Relationships
@@ -260,11 +274,23 @@ class Chunk(Base):
     embedding_model_version: Mapped[str] = mapped_column(String(100))
     # 'pending' | 'ready' | 'failed'. Default 'pending' so a row created
     # before the embedding call is in the right state for the
-    # cron-backfill path.
+    # cron-backfill path. The CheckConstraint pins this to the documented
+    # set at the DB level so typos can't silently land — see
+    # CRITIQUE-r0.md finding #10. Adding a new state in v1.5+ requires
+    # an explicit DDL migration (intentional friction).
     embedding_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending"
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "embedding_status IN ('pending', 'ready', 'failed')",
+            name="ck_chunk_embedding_status",
+        ),
+    )
 
     # Relationships
     paper: Mapped["Paper"] = relationship(back_populates="chunks")

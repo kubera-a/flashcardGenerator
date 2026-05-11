@@ -1,13 +1,14 @@
 """Database configuration and session management."""
 
 import logging
+import re
 from collections.abc import Generator
 
 import sqlite_vec
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from config.settings import DATA_DIR
+from config.settings import DATA_DIR, EMBEDDING_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,26 @@ def _load_sqlite_vec_extension(dbapi_conn, _connection_record) -> None:
     dbapi_conn.enable_load_extension(False)
 
 
+def _enable_sqlite_foreign_keys(dbapi_conn, _connection_record) -> None:
+    """SQLAlchemy `connect` listener — enable FK enforcement per connection.
+
+    SQLite ships with ``PRAGMA foreign_keys = OFF`` by default. Without
+    this listener, the ``ON DELETE CASCADE`` clause on ``Chunk.paper_id``
+    and the ``ON DELETE SET NULL`` clause on ``Paper.source_session_id``
+    are emitted in DDL but never honoured at runtime — deletes silently
+    leave orphan rows in ``chunks`` and dangling-FK rows in ``papers``.
+
+    The pragma is per-connection (not per-database), so it must be set
+    on every new physical connection. Same reasoning as the
+    ``sqlite-vec`` extension load above.
+
+    See CRITIQUE-r0.md finding #1.
+    """
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA foreign_keys = ON")
+    cur.close()
+
+
 # Create engine
 engine = create_engine(
     DATABASE_URL,
@@ -53,6 +74,10 @@ engine = create_engine(
 # or a class — we use the engine instance so test-time engines created via
 # `create_engine` separately do not pick this up).
 event.listen(engine, "connect", _load_sqlite_vec_extension)
+# FK enforcement listener — emit `PRAGMA foreign_keys = ON` on every new
+# connection so the schema's `ON DELETE CASCADE` / `SET NULL` clauses
+# actually fire. See `_enable_sqlite_foreign_keys` docstring + CRITIQUE-r0.md #1.
+event.listen(engine, "connect", _enable_sqlite_foreign_keys)
 
 # Session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -131,15 +156,81 @@ def run_migrations() -> None:
 # module) and cannot be declared via SQLAlchemy's Declarative mapper.
 # Created idempotently in `init_db()` after the ORM tables exist.
 #
-# Dimension matches `EMBEDDING_CONFIG["openai"]["dimensions"]` (1536 for
-# `text-embedding-3-small`). When v1.5 swaps to Voyage at 1024 dims,
-# this DDL needs the matching constant — keep the dimension literal in
-# sync with `config/settings.py` until a config-driven migration is
-# introduced (out of v1 scope per `ROADMAP-RAG.md` line 48).
-_CHUNK_EMBEDDINGS_DDL = (
-    "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0("
-    "chunk_id INTEGER PRIMARY KEY, embedding float[1536])"
-)
+# Dimension is sourced from `EMBEDDING_CONFIG["openai"]["dimensions"]`
+# (1536 for `text-embedding-3-small`) so swaps to a different dim model
+# (Voyage at 1024 dims in v1.5) are a config-only change rather than a
+# code change.
+#
+# **vec0 MATCH-only constraint** — virtual tables created with the vec0
+# module only support `WHERE embedding MATCH ? AND k = ? ORDER BY distance`.
+# They do NOT support compound predicates like
+# `WHERE embedding MATCH ? AND chunk_id IN (...)` or
+# `WHERE embedding MATCH ? AND embedding_status = 'ready'`. Filtering
+# by ORM-column predicates must happen POST-MATCH via a JOIN to the
+# `chunks` table. See sqlite-vec KNN docs:
+# https://alexgarcia.xyz/sqlite-vec/features/knn.html
+# (CRITIQUE-r0.md finding #12).
+
+
+def _chunk_embeddings_ddl(dim: int) -> str:
+    """Return the `CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings ...` DDL."""
+    return (
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0("
+        f"chunk_id INTEGER PRIMARY KEY, embedding float[{dim}])"
+    )
+
+
+# Module-level alias preserved for backwards compatibility with any external
+# callers that referenced the constant directly. The hard-coded 1536 here
+# matches the production default; the actual DDL used in `init_db()` is
+# generated dynamically from `EMBEDDING_CONFIG`.
+_CHUNK_EMBEDDINGS_DDL = _chunk_embeddings_ddl(1536)
+
+
+def _verify_chunk_embeddings_dim(conn, expected_dim: int) -> None:
+    """Guard against re-running `init_db()` when an existing `chunk_embeddings`
+    virtual table was created at a different dimension.
+
+    `CREATE VIRTUAL TABLE IF NOT EXISTS` is silent if the table already
+    exists — even if its DDL embeds a different dim. That silently leaves
+    the wrong-dim table in place, and subsequent inserts at the configured
+    dim fail at runtime with a cryptic `Dimension mismatch` error.
+
+    This helper reads the existing table's DDL from `sqlite_master`,
+    extracts the dim, and raises a loud `RuntimeError` if it doesn't
+    match `expected_dim`. A real dim change requires an explicit
+    migration step (drop the virtual table, recreate at the new dim,
+    re-populate from a re-embed pass) — out of scope for R0 but the
+    guard surfaces the situation rather than silently masking it.
+
+    See CRITIQUE-r0.md finding #2.
+    """
+    row = conn.execute(
+        text(
+            "SELECT sql FROM sqlite_master "
+            "WHERE name='chunk_embeddings' AND type='table'"
+        )
+    ).first()
+    if row is None:
+        # Table doesn't exist yet — IF NOT EXISTS will create it at `expected_dim`.
+        return
+    existing_sql = row[0] or ""
+    m = re.search(r"float\[(\d+)\]", existing_sql)
+    if m is None:
+        # DDL exists but doesn't match the expected shape (e.g. someone
+        # created `chunk_embeddings` as a non-vec0 table). Surface loudly.
+        raise RuntimeError(
+            "chunk_embeddings exists but its DDL doesn't match the expected "
+            f"vec0 shape `float[N]`: {existing_sql!r}"
+        )
+    actual_dim = int(m.group(1))
+    if actual_dim != expected_dim:
+        raise RuntimeError(
+            f"chunk_embeddings exists with dim={actual_dim} but config "
+            f"requests dim={expected_dim}. Migration required: drop the "
+            "virtual table, re-create at the new dim, and re-embed. See "
+            "RAG-DECISIONS §3 and CRITIQUE-r0.md finding #2."
+        )
 
 
 def init_db() -> None:
@@ -149,19 +240,31 @@ def init_db() -> None:
     DB with existing M1-M7 tables (sessions, cards, prompt_versions, ...)
     leaves them alone and creates only what's missing. Same posture as
     `run_migrations()` — `CREATE TABLE IF NOT EXISTS` semantics.
+
+    Raises:
+        RuntimeError: if a pre-existing `chunk_embeddings` virtual table
+            has a different dim than the currently-configured
+            `EMBEDDING_CONFIG["openai"]["dimensions"]`. See
+            `_verify_chunk_embeddings_dim`.
     """
     from backend.db.models import Base
 
     Base.metadata.create_all(bind=engine)
 
+    expected_dim = EMBEDDING_CONFIG["openai"]["dimensions"]
+
     # Enable WAL mode for concurrent read/write access
     with engine.connect() as conn:
         conn.execute(text("PRAGMA journal_mode=WAL"))
+        # Verify any pre-existing chunk_embeddings table matches the
+        # configured dim before the IF-NOT-EXISTS no-op silently masks
+        # a mismatch (CRITIQUE-r0.md finding #2).
+        _verify_chunk_embeddings_dim(conn, expected_dim)
         # Create the sqlite-vec virtual table for RAG v1. Idempotent
         # via IF NOT EXISTS so re-running init_db() on an existing DB
         # is a no-op for this table (matching the rest of the
         # migration pattern in run_migrations()).
-        conn.execute(text(_CHUNK_EMBEDDINGS_DDL))
+        conn.execute(text(_chunk_embeddings_ddl(expected_dim)))
         conn.commit()
 
     # Run migrations for existing databases

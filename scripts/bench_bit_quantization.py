@@ -5,19 +5,45 @@ RAG-DECISIONS §9 open question #2 (confirm Qdrant's 98.47% recall@10
 claim on a labelled set drawn from our domain before flipping
 USE_BIT_QUANTIZATION in production).
 
+.. WARNING::
+    **The synthetic-Gaussian + small-perturbation gold set in this
+    script does NOT model true semantic-neighbour structure.**
+
+    Real OpenAI ``text-embedding-3-small`` vectors are clustered by
+    semantic content with non-trivial inter-cluster geometry; a random
+    isotropic Gaussian at d=1536 with a 0.05-magnitude perturbation
+    lives well inside the noise floor of pair-wise L2 distances and the
+    "gold" top-10 ends up essentially noise-driven.
+
+    The recall@10 number printed by this script is therefore
+    **calibration scaffolding only** — it exercises the bit-quantize +
+    rescore code path end-to-end but should NOT be compared against
+    the Qdrant 98.47% benchmark or used as the production GO/NO-GO
+    signal for ``USE_BIT_QUANTIZATION``.
+
+    R4's actual calibration pass will re-run this with real OpenAI
+    embeddings on the user's chunked-paper corpus (see RAG-DECISIONS
+    §9 open question #2 and SURVEY-rag-embedding-index §Axis E).
+    Reported variables here are named ``synthetic_*`` to surface the
+    qualifier in any quick read.
+
+    See CRITIQUE-r0.md finding #8.
+
 Pipeline:
   1. Generate `n_base` random float32 base vectors (the "corpus").
   2. For each query in a labelled set, perturb a seed vector slightly
-     to create a known "true neighbour" pair; the query and its
-     perturbation form a `(query, expected_chunk_id)` row.
+     to create a synthetic "neighbour" pair; the query and its
+     perturbation form a `(query, expected_chunk_id)` row. **This pair
+     is synthetic — see warning above.**
   3. Build two indices over the corpus: a vec0 float32 flat index, and
      a vec0 bit-quantized companion table (1 bit per dim, sign-of).
-  4. For each query: run float32 top-10 (the gold), then bit-quantized
-     top-30 (3× candidate set) and rescore with float32 to top-10
-     (the production path R4 will use).
-  5. Compute recall@10 = mean(|bit_top10 ∩ float_top10| / 10).
+  4. For each query: run float32 top-10 (the synthetic gold), then
+     bit-quantized top-30 (3× candidate set) and rescore with float32
+     to top-10 (the production path R4 will use).
+  5. Compute synthetic_recall@10 = mean(|bit_top10 ∩ float_top10| / 10).
 
-Prints recall@10 and latency ratio (bit-rescore p50 / float-flat p50).
+Prints synthetic_recall@10 and latency ratio (bit-rescore p50 /
+float-flat p50).
 
 Usage:
     .venv/bin/python scripts/bench_bit_quantization.py --n 1000
@@ -96,7 +122,9 @@ def run_bench(n_base: int, n_queries: int, dim: int, k: int, seed: int) -> None:
 
     f32_lat: list[float] = []
     bit_rescore_lat: list[float] = []
-    recall_hits: list[float] = []
+    # Synthetic — see the module docstring's WARNING. Variable name
+    # echoes the qualifier so any glance at the source surfaces it.
+    synthetic_recall_hits: list[float] = []
     for q in queries:
         q_f32_bytes = _serialize_f32(q)
         q_bit_bytes = _serialize_bit(q)
@@ -131,11 +159,13 @@ def run_bench(n_base: int, n_queries: int, dim: int, k: int, seed: int) -> None:
             bit_top_ids = set()
         bit_rescore_lat.append((time.perf_counter() - t0) * 1000.0)
 
-        recall_hits.append(len(gold_ids & bit_top_ids) / max(1, len(gold_ids)))
+        synthetic_recall_hits.append(
+            len(gold_ids & bit_top_ids) / max(1, len(gold_ids))
+        )
 
     f32_p50 = float(np.percentile(f32_lat, 50))
     bit_p50 = float(np.percentile(bit_rescore_lat, 50))
-    recall = float(np.mean(recall_hits))
+    synthetic_recall = float(np.mean(synthetic_recall_hits))
     print(
         f"Float32 flat   (n={n_base}, k={k}): p50={f32_p50:.2f}ms p95={float(np.percentile(f32_lat, 95)):.2f}ms"
     )
@@ -143,10 +173,16 @@ def run_bench(n_base: int, n_queries: int, dim: int, k: int, seed: int) -> None:
         f"Bit + rescore  (n={n_base}, k={k}, 3x cand): p50={bit_p50:.2f}ms p95={float(np.percentile(bit_rescore_lat, 95)):.2f}ms"
     )
     print(
-        f"recall@{k} (bit-rescore vs float gold): {recall * 100:.2f}%   "
+        f"synthetic_recall@{k} (bit-rescore vs float-gold, NOT semantic): "
+        f"{synthetic_recall * 100:.2f}%   "
         f"latency ratio: {bit_p50 / max(f32_p50, 1e-9):.2f}x"
     )
-    print("Qdrant reference for binary quantization: 98.47% recall@10")
+    print(
+        "NOTE: This recall is on a synthetic gold set (perturb-and-search), "
+        "NOT a semantic neighbour set. Do NOT compare directly against the "
+        "Qdrant 98.47% reference — R4 calibration with real OpenAI "
+        "embeddings is the production GO/NO-GO. See CRITIQUE-r0.md #8."
+    )
 
     conn.close()
 

@@ -257,3 +257,158 @@ async def test_stream_unsupported_provider_raises(monkeypatch):
     with pytest.raises(ValueError, match="Unsupported LLM provider"):
         async for _ in llm.stream_generate_completion("hi"):
             pass
+
+
+# ---------- cancellation + concurrent + pre-first-token (CRITIQUE-r0.md #4) ----------
+
+
+class _CancellableAnthropicStream:
+    """Like _FakeAnthropicStream but records __aexit__ invocations."""
+
+    def __init__(self, chunks: list[str]):
+        self._chunks = chunks
+        self.aexit_calls: list[type | None] = []
+        self.aenter_called = False
+
+    async def __aenter__(self):
+        self.aenter_called = True
+        return self
+
+    async def __aexit__(self, exc_type, exc, exc_tb):
+        self.aexit_calls.append(exc_type)
+        return None
+
+    @property
+    def text_stream(self):
+        async def gen():
+            for c in self._chunks:
+                yield c
+
+        return gen()
+
+
+async def test_anthropic_stream_cancellation_closes_context(monkeypatch):
+    """Consumer aclose() during streaming triggers __aexit__ on the manager.
+
+    This is the cleanup contract R3's SSE route relies on: when the
+    client disconnects, the FastAPI generator is cancelled, which
+    propagates an aclose() into our async-generator, which must
+    release the underlying HTTP stream via the context manager's exit.
+    """
+    fake_stream = _CancellableAnthropicStream(["a", "b", "c", "d", "e"])
+    fake_client = MagicMock()
+    fake_client.messages.stream = MagicMock(return_value=fake_stream)
+    monkeypatch.setattr(
+        "modules.llm_interface.AsyncAnthropic", lambda **_kwargs: fake_client
+    )
+
+    llm = LLMInterface(provider="anthropic")
+    gen = llm.stream_generate_completion("hi")
+    first = await gen.__anext__()
+    assert first == "a"
+    assert fake_stream.aenter_called is True
+    # Consumer cancels mid-stream.
+    await gen.aclose()
+    # __aexit__ must have fired exactly once with the cancellation.
+    assert len(fake_stream.aexit_calls) == 1
+
+
+async def test_anthropic_pre_first_token_error_propagates_without_retry(monkeypatch):
+    """A mid-stream-style error raised BEFORE the first yield must not retry.
+
+    The pre-stream retry boundary is at the coroutine that opens the
+    stream — by the time `text_stream` is iterating, we're past the
+    boundary. An error on the *first* iteration (index 0) is still
+    mid-stream from the retry policy's POV; it must propagate without
+    re-opening the stream.
+    """
+    fake_client = MagicMock()
+    err = _make_anthropic_rate_limit_error()
+    # mid_stream_exc fires at index 1 by default in _FakeAnthropicStream;
+    # build a variant that fires at index 0 — i.e. before any yield.
+    class _PreFirstTokenStream(_FakeAnthropicStream):
+        @property
+        def text_stream(self):
+            async def gen():
+                if self._mid_stream_exc is not None:
+                    raise self._mid_stream_exc
+                for c in self._chunks:
+                    yield c
+
+            return gen()
+
+    fake_client.messages.stream = MagicMock(
+        return_value=_PreFirstTokenStream(["never-seen"], mid_stream_exc=err)
+    )
+    monkeypatch.setattr(
+        "modules.llm_interface.AsyncAnthropic", lambda **_kwargs: fake_client
+    )
+
+    llm = LLMInterface(provider="anthropic")
+    collected: list[str] = []
+    with pytest.raises(anthropic.RateLimitError):
+        async for c in llm.stream_generate_completion("hi"):
+            collected.append(c)
+
+    assert collected == []
+    # Critically: stream was opened exactly once. If retry covered the
+    # whole generator, this would be 2+.
+    assert fake_client.messages.stream.call_count == 1
+
+
+async def test_two_concurrent_streams_dont_share_state(monkeypatch):
+    """Two interleaved stream_generate_completion calls don't see each other's tokens.
+
+    Smoke-tests that the `cached_property`-backed `_async_anthropic` doesn't
+    accidentally serialise concurrent streams through the same underlying
+    state. Both streams share the SAME `AsyncAnthropic` client instance —
+    the SDK is expected to make concurrent calls independent.
+    """
+    import asyncio
+
+    # Each call returns a separate fake stream, so we can verify
+    # the per-call streams don't bleed.
+    streams = [
+        _CancellableAnthropicStream(["a1", "a2", "a3"]),
+        _CancellableAnthropicStream(["b1", "b2", "b3"]),
+    ]
+    call_count = {"n": 0}
+
+    def _stream_factory(**_kwargs):
+        i = call_count["n"]
+        call_count["n"] += 1
+        return streams[i]
+
+    fake_client = MagicMock()
+    fake_client.messages.stream = MagicMock(side_effect=_stream_factory)
+    monkeypatch.setattr(
+        "modules.llm_interface.AsyncAnthropic", lambda **_kwargs: fake_client
+    )
+
+    llm = LLMInterface(provider="anthropic")
+
+    async def _consume(prompt: str) -> list[str]:
+        return [c async for c in llm.stream_generate_completion(prompt)]
+
+    results = await asyncio.gather(_consume("prompt-a"), _consume("prompt-b"))
+    # Each result list contains only its own stream's chunks.
+    assert results[0] == ["a1", "a2", "a3"]
+    assert results[1] == ["b1", "b2", "b3"]
+    # Each context was entered and exited exactly once.
+    assert all(s.aenter_called for s in streams)
+    assert all(len(s.aexit_calls) == 1 for s in streams)
+
+
+def test_async_anthropic_lives_at_clean_attribute_name():
+    """`cached_property` stores the cached client at `_async_anthropic` —
+    no name-mangling artifact (`_LLMInterface__async_anthropic`).
+
+    Regression guard for CRITIQUE-r0.md finding #5.
+    """
+    llm = LLMInterface(provider="anthropic")
+    # Force lazy init.
+    _ = llm._async_anthropic
+    # The cached value must live at the public name on the instance.
+    assert "_async_anthropic" in llm.__dict__
+    # And there must be NO name-mangled artefact from the old pattern.
+    assert "_LLMInterface__async_anthropic" not in llm.__dict__
