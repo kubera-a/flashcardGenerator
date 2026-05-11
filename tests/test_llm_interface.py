@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import anthropic
 import openai
 import pytest
+from anthropic._exceptions import OverloadedError as _AnthropicOverloadedError
 
 from modules.llm_interface import LLMInterface, _extract_json_from_response
 
@@ -212,6 +213,66 @@ def test_call_anthropic_retries_on_connection_error(mock_anthropic_client):
     assert mock_anthropic_client.messages.create.call_count == 2
 
 
+def test_call_anthropic_retries_on_overloaded_error(mock_anthropic_client):
+    """``OverloadedError`` (HTTP 529, server-overload) is a sibling of
+    ``InternalServerError`` in the SDK MRO — not a subclass — so it must
+    be listed explicitly in the retry tuple. This test pins that contract:
+    a one-shot ``OverloadedError`` is retried and recovered, exactly like
+    a one-shot ``RateLimitError``.
+    """
+    mock_anthropic_client.messages.create.side_effect = [
+        _AnthropicOverloadedError(
+            message="overloaded",
+            response=MagicMock(status_code=529),
+            body=None,
+        ),
+        MagicMock(content=[MagicMock(text="recovered after overload")]),
+    ]
+    llm = LLMInterface(provider="anthropic")
+    result = llm._call_anthropic("u", "s")
+    assert result == "recovered after overload"
+    assert mock_anthropic_client.messages.create.call_count == 2
+
+
+def test_call_anthropic_retries_on_internal_server_error(mock_anthropic_client):
+    """``InternalServerError`` (HTTP 5xx) is in the retry whitelist;
+    a one-shot 5xx is retried and recovered. Distinct from
+    ``OverloadedError`` (a sibling under ``APIStatusError``) so this
+    test guards against the easy refactor mistake of collapsing the two.
+    """
+    mock_anthropic_client.messages.create.side_effect = [
+        anthropic.InternalServerError(
+            message="server error",
+            response=MagicMock(status_code=500),
+            body=None,
+        ),
+        MagicMock(content=[MagicMock(text="recovered after 5xx")]),
+    ]
+    llm = LLMInterface(provider="anthropic")
+    result = llm._call_anthropic("u", "s")
+    assert result == "recovered after 5xx"
+    assert mock_anthropic_client.messages.create.call_count == 2
+
+
+def test_call_anthropic_does_not_retry_on_bad_request(mock_anthropic_client):
+    """``BadRequestError`` (HTTP 400) is a permanent error — it means the
+    caller sent a malformed payload (e.g. a model id that doesn't exist,
+    a token count exceeding the model's window, a malformed content block).
+    Retrying would only delay the actionable error. Pin the no-retry
+    contract here so a future widening of the retry tuple (e.g.
+    accidentally adding ``APIStatusError`` as the base class) is caught.
+    """
+    mock_anthropic_client.messages.create.side_effect = anthropic.BadRequestError(
+        message="invalid model id",
+        response=MagicMock(status_code=400),
+        body=None,
+    )
+    llm = LLMInterface(provider="anthropic")
+    with pytest.raises(anthropic.BadRequestError):
+        llm._call_anthropic("u", "s")
+    assert mock_anthropic_client.messages.create.call_count == 1
+
+
 def test_call_anthropic_gives_up_after_5_attempts(mock_anthropic_client):
     """The retry policy stops at 5 attempts and reraises the underlying error."""
     mock_anthropic_client.messages.create.side_effect = anthropic.RateLimitError(
@@ -269,6 +330,24 @@ def test_call_anthropic_does_not_retry_on_auth_error(mock_anthropic_client):
             id="rate_limit_retries_5x",
         ),
         pytest.param(
+            lambda: _AnthropicOverloadedError(
+                message="overloaded",
+                response=MagicMock(status_code=529),
+                body=None,
+            ),
+            5,
+            id="overloaded_retries_5x",
+        ),
+        pytest.param(
+            lambda: anthropic.InternalServerError(
+                message="server error",
+                response=MagicMock(status_code=500),
+                body=None,
+            ),
+            5,
+            id="internal_server_retries_5x",
+        ),
+        pytest.param(
             lambda: anthropic.APIConnectionError(request=MagicMock()),
             5,
             id="connection_retries_5x",
@@ -281,6 +360,15 @@ def test_call_anthropic_does_not_retry_on_auth_error(mock_anthropic_client):
             ),
             1,
             id="auth_does_not_retry",
+        ),
+        pytest.param(
+            lambda: anthropic.BadRequestError(
+                message="invalid request",
+                response=MagicMock(status_code=400),
+                body=None,
+            ),
+            1,
+            id="bad_request_does_not_retry",
         ),
     ],
 )

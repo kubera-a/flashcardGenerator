@@ -14,6 +14,16 @@ import anthropic
 import httpx
 import openai
 from anthropic import Anthropic
+
+# ``OverloadedError`` is not re-exported by ``anthropic.__init__`` in the
+# 0.49.x line (only the typed-public list — ``RateLimitError``,
+# ``InternalServerError``, etc. — appears in the top-level namespace), but
+# the SDK does ship it as a stable ``APIStatusError`` subclass distinct
+# from ``InternalServerError``. We import it from ``_exceptions`` (the
+# same path the SDK's own ``__init__`` re-exports from). If a future SDK
+# release promotes it to the top-level namespace, the import here can be
+# simplified to ``anthropic.OverloadedError`` without behavioural change.
+from anthropic._exceptions import OverloadedError as _AnthropicOverloadedError
 from tenacity import (
     before_sleep_log,
     retry,
@@ -47,6 +57,23 @@ logger = logging.getLogger(__name__)
 # versions. Bounds attempts and total wall time so a sustained 429 incident
 # can no longer wedge a worker thread for 80+ minutes.
 #
+# The retry-allowlist covers the transient failure classes both SDKs
+# define:
+#
+#   - ``RateLimitError`` (HTTP 429, pure rate-limit)
+#   - ``OverloadedError`` (Anthropic-only; HTTP 529, server is overloaded
+#     and asks the client to back off — siblings of ``InternalServerError``
+#     in the SDK MRO, not subclasses, so they must be listed explicitly)
+#   - ``InternalServerError`` (HTTP 5xx family)
+#   - ``APIConnectionError`` (network/socket failures; includes
+#     ``APITimeoutError`` as a subclass in both SDKs)
+#
+# Permanent errors — ``AuthenticationError``, ``BadRequestError``,
+# ``PermissionDeniedError``, ``NotFoundError``, ``UnprocessableEntityError`` —
+# are intentionally NOT in the tuple. Those represent caller bugs (bad
+# key, malformed request, wrong model id) where retrying would only burn
+# budget and delay the actionable error.
+#
 # Wait sequence (with jitter): ~1s, ~2s, ~4s, ~8s, then raise. Total max
 # wall time on full failure: ~30s. Compare to the previous code's
 # unbounded recursion.
@@ -54,11 +81,14 @@ _RETRY_LLM = retry(
     retry=retry_if_exception_type(
         (
             anthropic.RateLimitError,
-            anthropic.APIConnectionError,
+            _AnthropicOverloadedError,
             anthropic.InternalServerError,
+            anthropic.APIConnectionError,
+            anthropic.APITimeoutError,
             openai.RateLimitError,
-            openai.APIConnectionError,
             openai.InternalServerError,
+            openai.APIConnectionError,
+            openai.APITimeoutError,
         )
     ),
     wait=wait_exponential_jitter(initial=1, max=60),
