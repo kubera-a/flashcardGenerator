@@ -301,3 +301,96 @@ class AnkiConnectStatusResponse(BaseModel):
     available: bool
     version: int | None = None
     decks: list[str] = []
+
+
+# ---------- Paper / Chunk schemas (R1) ----------
+#
+# Pydantic v2 with `model_config = ConfigDict(from_attributes=True)` so
+# FastAPI can auto-serialize SQLAlchemy ORM rows. The status-summary
+# breakdown is computed in the route handler (not on the ORM), since
+# it's a derived field — keeping it off the model avoids tempting
+# anyone to persist it.
+
+
+class PaperCreate(BaseModel):
+    """Body for the JSON branch of `POST /api/v1/papers`.
+
+    Used when the user creates a metadata-only Paper (no PDF, no .bib).
+    The multipart branch doesn't use this schema — FastAPI parses the
+    file via `UploadFile` directly.
+    """
+
+    title: str
+    authors: str | None = None
+    year: int | None = None
+    source: str = "manual"  # 'upload' | 'bib' | 'manual'
+    source_metadata: dict | None = None
+    file_path: str | None = None
+
+
+class ChunkResponse(BaseModel):
+    """One chunk row, as returned by `GET /papers/{id}/chunks` and embedded
+    in `PaperWithChunksResponse`.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    paper_id: int
+    chunk_index: int
+    text: str
+    page_start: int | None = None
+    page_end: int | None = None
+    token_count: int | None = None
+    embedding_status: str
+    embedding_model_version: str
+    created_at: datetime
+
+
+class _EmbeddingStatusSummary(BaseModel):
+    """Per-paper rollup of chunk embedding states."""
+
+    pending: int = 0
+    ready: int = 0
+    failed: int = 0
+
+
+class PaperResponse(BaseModel):
+    """Paper row + derived fields. Returned by list / create / delete-OK."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int
+    title: str
+    authors: str | None = None
+    year: int | None = None
+    source: str
+    source_metadata: dict | None = None
+    file_path: str | None = None
+    source_session_id: int | None = None
+    chunks_count: int = 0
+    embedding_status_summary: _EmbeddingStatusSummary = _EmbeddingStatusSummary()
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaperWithChunksResponse(PaperResponse):
+    """Same as `PaperResponse` plus the full chunks list (no embedding blobs).
+
+    Used by `GET /papers/{id}`. The chunks list can be large (50-page paper
+    ≈ 100 chunks); the frontend can paginate via `/papers/{id}/chunks` if
+    needed, but the detail view defaults to "everything in one round-trip"
+    matching the existing `SessionResponse` precedent.
+    """
+
+    chunks: list[ChunkResponse] = []
+
+
+class PaperListResponse(BaseModel):
+    """Envelope for paginated `GET /papers/` results."""
+
+    items: list[PaperResponse]
+    total: int
+    page: int
+    page_size: int
