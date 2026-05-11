@@ -1,16 +1,77 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import { renderWithProvidersAndUser, mockAxiosResponse } from '../../../test/render-with-providers';
 import { ExplainPanel } from '../ExplainPanel';
+import type { RagStreamHandlers, StreamRetrievedItem } from '../../../api/rag-stream';
+import { FatalStreamError } from '../../../api/rag-stream';
+import type { RAGCitation, RAGQueryRequest } from '../../../types';
 
-// Mock the api client so the panel never actually hits the network.
+// Mock the streaming module + axios client so the panel never hits
+// the network. The streaming mock is what's actively exercised in
+// R3 — the JSON client is exercised only on stream-failure fallback.
+vi.mock('../../../api/rag-stream', async () => {
+  const actual =
+    await vi.importActual<typeof import('../../../api/rag-stream')>(
+      '../../../api/rag-stream',
+    );
+  return {
+    ...actual,
+    streamRagQuery: vi.fn(),
+  };
+});
+
 vi.mock('../../../api/client', () => ({
   ragApi: {
     query: vi.fn(),
   },
 }));
 
+import { streamRagQuery } from '../../../api/rag-stream';
 import { ragApi } from '../../../api/client';
+
+// Helper: drive a streamRagQuery mock through the canonical event
+// sequence (retrieved → tokens → citations → done). Each call to
+// `streamRagQuery` is a one-shot async run — the mock can be set per
+// test to control exactly which handlers fire.
+type ScriptEvent =
+  | { type: 'retrieved'; data: StreamRetrievedItem[] }
+  | { type: 'token'; data: string }
+  | { type: 'citations'; data: RAGCitation[] }
+  | { type: 'error'; data: string };
+
+function makeStreamScript(events: ScriptEvent[]) {
+  return async (
+    _body: RAGQueryRequest,
+    handlers: RagStreamHandlers,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    for (const ev of events) {
+      if (signal?.aborted) return;
+      // Yield each event in a microtask so React can re-render
+      // between them (the test asserts intermediate states).
+      await Promise.resolve();
+      switch (ev.type) {
+        case 'retrieved':
+          handlers.onRetrieved?.(ev.data);
+          break;
+        case 'token':
+          handlers.onToken?.(ev.data);
+          break;
+        case 'citations':
+          handlers.onCitations?.(ev.data);
+          break;
+        case 'error':
+          handlers.onError?.(ev.data);
+          break;
+      }
+    }
+    handlers.onDone?.();
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -30,20 +91,25 @@ describe('ExplainPanel', () => {
     const toggle = screen.getByRole('button', { name: /^explain$/i });
     expect(toggle).toBeInTheDocument();
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(streamRagQuery).not.toHaveBeenCalled();
     expect(ragApi.query).not.toHaveBeenCalled();
-    // Body is collapsed.
     expect(screen.queryByTestId('explain-panel-body')).not.toBeInTheDocument();
   });
 
-  it('expands on click, calls ragApi.query with the card front+back, and renders the answer + citations', async () => {
-    vi.mocked(ragApi.query).mockResolvedValueOnce(
-      mockAxiosResponse({
-        answer: 'Multi-head attention attends jointly to different subspaces.',
-        citations: [
-          { chunk_id: 7, paper_id: 42, page: 4, quote: 'multi-head attention' },
-          { chunk_id: 8, paper_id: 42, page: 5, quote: 'subspaces' },
-        ],
-      }),
+  it('streams tokens incrementally and renders citations from the terminal event', async () => {
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [{ chunk_id: 7, paper_id: 42, page_start: 4, page_end: 4 }] },
+        { type: 'token', data: 'Multi-head ' },
+        { type: 'token', data: 'attention attends jointly.' },
+        {
+          type: 'citations',
+          data: [
+            { chunk_id: 7, paper_id: 42, page: 4, quote: 'multi-head attention' },
+            { chunk_id: 8, paper_id: 42, page: 5, quote: 'subspaces' },
+          ],
+        },
+      ]),
     );
 
     const { user } = renderWithProvidersAndUser(
@@ -57,40 +123,43 @@ describe('ExplainPanel', () => {
 
     await user.click(screen.getByRole('button', { name: /^explain$/i }));
 
-    // The API call fires with the right payload.
     await waitFor(() => {
-      expect(ragApi.query).toHaveBeenCalledWith({
-        query: 'What is attention?\nA mechanism for weighting.',
-        paper_id: 42,
-        top_k: 3,
-      });
+      expect(streamRagQuery).toHaveBeenCalled();
+    });
+    const [body] = vi.mocked(streamRagQuery).mock.calls[0];
+    expect(body).toEqual({
+      query: 'What is attention?\nA mechanism for weighting.',
+      paper_id: 42,
+      top_k: 3,
     });
 
-    // Loading state then answer.
     expect(
       await screen.findByText(/multi-head attention attends jointly/i),
     ).toBeInTheDocument();
 
-    // Citation chips render. The label uses `p.{page}` when page is known.
-    const chips = screen.getAllByRole('button', { name: /^\[/ });
+    // Citation chips materialize at end-of-stream.
+    const chips = await screen.findAllByRole('button', { name: /^\[/ });
     expect(chips).toHaveLength(2);
     expect(chips[0]).toHaveTextContent('[p.4]');
     expect(chips[1]).toHaveTextContent('[p.5]');
 
-    // Regenerate button is present after a successful fetch.
     expect(screen.getByRole('button', { name: /^regenerate$/i })).toBeInTheDocument();
-
-    // aria-expanded flips on the toggle.
-    expect(screen.getByRole('button', { name: /hide explanation/i })).toHaveAttribute(
-      'aria-expanded',
-      'true',
-    );
+    // Fallback was never invoked.
+    expect(ragApi.query).not.toHaveBeenCalled();
   });
 
-  it('renders an error banner when ragApi.query rejects', async () => {
-    vi.mocked(ragApi.query).mockRejectedValueOnce({
-      response: { data: { detail: 'Upstream LLM hallucinated' } },
-    });
+  it('falls back to the JSON endpoint when the stream cannot open', async () => {
+    vi.mocked(streamRagQuery).mockRejectedValueOnce(
+      new FatalStreamError('RAG stream failed: 500 Server Error'),
+    );
+    vi.mocked(ragApi.query).mockResolvedValueOnce(
+      mockAxiosResponse({
+        answer: 'JSON-path answer for fallback.',
+        citations: [
+          { chunk_id: 7, paper_id: 42, page: 4, quote: 'q' },
+        ],
+      }),
+    );
 
     const { user } = renderWithProvidersAndUser(
       <ExplainPanel
@@ -103,21 +172,94 @@ describe('ExplainPanel', () => {
 
     await user.click(screen.getByRole('button', { name: /^explain$/i }));
 
+    await waitFor(() => {
+      expect(streamRagQuery).toHaveBeenCalled();
+      expect(ragApi.query).toHaveBeenCalledWith({
+        query: 'Q\nA',
+        paper_id: 42,
+        top_k: 3,
+      });
+    });
+
     expect(
-      await screen.findByText(/upstream llm hallucinated/i),
+      await screen.findByText(/json-path answer for fallback/i),
     ).toBeInTheDocument();
-    // The role="alert" comes from ErrorBanner with variant='error'.
+  });
+
+  it('renders an error banner when the stream emits a terminal error event', async () => {
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'partial...' },
+        { type: 'error', data: 'upstream_error: overloaded_error' },
+      ]),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <ExplainPanel cardId={1} cardFront="Q" cardBack="A" paperId={42} />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^explain$/i }));
+
+    expect(
+      await screen.findByText(/overloaded_error/i),
+    ).toBeInTheDocument();
+    // The role="alert" comes from ErrorBanner.
     expect(screen.getByRole('alert')).toBeInTheDocument();
+    // The mid-stream error is not a stream-open failure, so we do NOT
+    // fall back to JSON.
+    expect(ragApi.query).not.toHaveBeenCalled();
+    // Regenerate is still offered.
+    expect(screen.getByRole('button', { name: /^regenerate$/i })).toBeInTheDocument();
+  });
+
+  it('Regenerate reissues a fresh stream call and replaces the prior answer', async () => {
+    // First stream returns A; Regenerate triggers a second stream
+    // returning B. The displayed answer should switch from A to B.
+    vi.mocked(streamRagQuery)
+      .mockImplementationOnce(
+        makeStreamScript([
+          { type: 'retrieved', data: [] },
+          { type: 'token', data: 'first answer' },
+          { type: 'citations', data: [] },
+        ]),
+      )
+      .mockImplementationOnce(
+        makeStreamScript([
+          { type: 'retrieved', data: [] },
+          { type: 'token', data: 'second answer' },
+          { type: 'citations', data: [] },
+        ]),
+      );
+
+    const { user } = renderWithProvidersAndUser(
+      <ExplainPanel cardId={1} cardFront="Q" cardBack="A" paperId={42} />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^explain$/i }));
+    expect(await screen.findByText(/first answer/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^regenerate$/i }));
+
+    await waitFor(() => {
+      expect(streamRagQuery).toHaveBeenCalledTimes(2);
+    });
+    expect(await screen.findByText(/second answer/i)).toBeInTheDocument();
+    expect(screen.queryByText(/first answer/i)).not.toBeInTheDocument();
   });
 
   it('opens a citation side panel with the quote when a chip is clicked', async () => {
-    vi.mocked(ragApi.query).mockResolvedValueOnce(
-      mockAxiosResponse({
-        answer: 'See chunk 7.',
-        citations: [
-          { chunk_id: 7, paper_id: 42, page: 4, quote: 'verbatim quote text' },
-        ],
-      }),
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'See chunk 7.' },
+        {
+          type: 'citations',
+          data: [
+            { chunk_id: 7, paper_id: 42, page: 4, quote: 'verbatim quote text' },
+          ],
+        },
+      ]),
     );
 
     const { user } = renderWithProvidersAndUser(
@@ -128,13 +270,11 @@ describe('ExplainPanel', () => {
     const chip = await screen.findByRole('button', { name: /^\[p\.4\]$/ });
     await user.click(chip);
 
-    // Side panel renders the quote and the paper/page meta.
     const dialog = await screen.findByRole('dialog', { name: /citation details/i });
     expect(dialog).toHaveTextContent('verbatim quote text');
     expect(dialog).toHaveTextContent('Paper 42');
     expect(dialog).toHaveTextContent('page 4');
 
-    // Close button dismisses it.
     await user.click(screen.getByRole('button', { name: /close citation panel/i }));
     expect(
       screen.queryByRole('dialog', { name: /citation details/i }),
@@ -142,13 +282,15 @@ describe('ExplainPanel', () => {
   });
 
   it('uses chunk_id fallback in chip label when page is null', async () => {
-    vi.mocked(ragApi.query).mockResolvedValueOnce(
-      mockAxiosResponse({
-        answer: 'No page info.',
-        citations: [
-          { chunk_id: 99, paper_id: 42, page: null, quote: 'q' },
-        ],
-      }),
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'No page info.' },
+        {
+          type: 'citations',
+          data: [{ chunk_id: 99, paper_id: 42, page: null, quote: 'q' }],
+        },
+      ]),
     );
 
     const { user } = renderWithProvidersAndUser(
@@ -160,15 +302,18 @@ describe('ExplainPanel', () => {
     expect(chip).toBeInTheDocument();
   });
 
-  // CRITIQUE-r2.md #4 — Escape dismisses the CitationPanel.
   it('dismisses the citation side panel on Escape key', async () => {
-    vi.mocked(ragApi.query).mockResolvedValueOnce(
-      mockAxiosResponse({
-        answer: 'See chunk 7.',
-        citations: [
-          { chunk_id: 7, paper_id: 42, page: 4, quote: 'verbatim quote text' },
-        ],
-      }),
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'See chunk 7.' },
+        {
+          type: 'citations',
+          data: [
+            { chunk_id: 7, paper_id: 42, page: 4, quote: 'verbatim quote text' },
+          ],
+        },
+      ]),
     );
 
     const { user } = renderWithProvidersAndUser(
@@ -182,7 +327,6 @@ describe('ExplainPanel', () => {
       await screen.findByRole('dialog', { name: /citation details/i }),
     ).toBeInTheDocument();
 
-    // Escape closes the panel.
     await user.keyboard('{Escape}');
     expect(
       screen.queryByRole('dialog', { name: /citation details/i }),

@@ -1,32 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
 import { ragApi } from '../../api/client';
+import { FatalStreamError, streamRagQuery } from '../../api/rag-stream';
 import type { RAGAnswer, RAGCitation } from '../../types';
 import { ErrorBanner } from '../../components/ErrorBanner';
+import { CitationPanel } from '../../components/CitationPanel';
 
 // ExplainPanel — per-card RAG affordance.
 //
-// Renders a `[Explain]` toggle button under a card; on first expand
-// the panel kicks off a `POST /api/v1/rag/query` with the card's
-// front+back as the query. The retrieved answer + inline citation
-// chips appear below the card. Clicking a chip opens a side panel
-// with the chunk's short verbatim quote (the RAG response carries a
-// `quote` field per citation; the full chunk text + paper title link
-// arrives in R3 once PaperDetailPage ships).
+// R3 refactor: was a one-shot `useMutation` against `POST /rag/query`
+// (JSON). Now opens an SSE stream against `POST /rag/query/stream`
+// (token-by-token) and falls back to the JSON endpoint if the stream
+// can't be opened (HTTP error, non-text/event-stream response, etc).
 //
-// Architectural choices:
+// Streaming flow:
+//   1. User clicks Explain → `streamRagQuery` opens an SSE connection.
+//   2. `retrieved` event arrives (~50-200 ms) → loading state continues
+//      but we know retrieval succeeded; chip skeletons can render here
+//      in a future enhancement.
+//   3. `token` events stream in → we append each to `answerText`.
+//   4. `citations` event arrives → we set `citations`. Stream closes.
+//   5. `error` event (terminal) → we set `streamError` for the banner.
 //
-//   - Plain `useMutation` (not `useQuery`) because the request fires
-//     from a user click, not a route/page change. Re-running on
-//     Regenerate is `mutate({ ... })` again — TanStack Query handles
-//     the cancellation of in-flight calls via AbortController on the
-//     mutation's `signal` automatically.
+// Fallback: if the SSE call rejects (FatalStreamError or any
+// pre-stream HTTP error), we transparently fire the R2 `ragApi.query`
+// JSON call. The user sees a single round-trip latency rather than a
+// failed banner.
 //
-//   - We accept `paperId: number | null` rather than `paperId?: number`.
-//     The card → paper bridge isn't yet on the card object (R1
-//     wired only papers.source_session_id, not cards.paper_id); for
-//     R2 we lean on the caller to supply `paperId` if it has one and
-//     fall back to cross-library scope (paper_id=null) otherwise.
+// Regenerate: cancels any in-flight stream via AbortController and
+// reissues. Mid-stream retry is unsound (see learning-docs/08); this
+// is the user-facing recovery path.
 
 interface ExplainPanelProps {
   cardId: number;
@@ -44,45 +46,130 @@ export function ExplainPanel({
   const [selectedCitation, setSelectedCitation] = useState<RAGCitation | null>(
     null,
   );
+  const [answerText, setAnswerText] = useState('');
+  const [citations, setCitations] = useState<RAGCitation[]>([]);
+  const [retrievedReady, setRetrievedReady] = useState(false);
+  const [isPending, setIsPending] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const queryText = [cardFront, cardBack].filter(Boolean).join('\n');
 
-  const { mutate: askRag, data, error, isPending } = useMutation({
-    mutationFn: async () => {
-      const resp = await ragApi.query({
-        query: queryText,
-        paper_id: paperId,
-        // Single-paper Explain uses top_k=3 per RAG-DECISIONS §1.
-        // When paperId is null we still pass 3 so the latency budget
-        // for the Explain affordance stays bounded; cross-library
-        // mode is properly exercised by the Ask Library page (R3).
-        top_k: 3,
-      });
-      return resp.data as RAGAnswer;
-    },
-  });
+  // Cancels any in-flight stream cleanly. Used by Regenerate and the
+  // unmount cleanup so we never leak fetch connections.
+  const cancelInFlight = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+  }, []);
+
+  const runFallbackJsonQuery = useCallback(async () => {
+    // R2 JSON endpoint is the safe degradation when SSE can't open.
+    const resp = await ragApi.query({
+      query: queryText,
+      paper_id: paperId,
+      top_k: 3,
+    });
+    const ans = resp.data as RAGAnswer;
+    setAnswerText(ans.answer);
+    setCitations(ans.citations);
+  }, [paperId, queryText]);
+
+  const runStream = useCallback(async () => {
+    cancelInFlight();
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    setAnswerText('');
+    setCitations([]);
+    setRetrievedReady(false);
+    setStreamError(null);
+    setIsPending(true);
+
+    try {
+      await streamRagQuery(
+        { query: queryText, paper_id: paperId, top_k: 3 },
+        {
+          onRetrieved: () => setRetrievedReady(true),
+          onToken: (t) => setAnswerText((prev) => prev + t),
+          onCitations: (cs) => setCitations(cs),
+          onError: (msg) => setStreamError(msg),
+          onDone: () => {
+            setIsPending(false);
+            abortRef.current = null;
+          },
+        },
+        ac.signal,
+      );
+    } catch (err) {
+      // Stream couldn't even open — fall back to the JSON endpoint
+      // (R2 surface). FatalStreamError comes from a non-200 HTTP
+      // response or a non-text/event-stream content-type. Either way,
+      // the same query may still succeed via the JSON path because
+      // pre-stream HTTP errors only block streaming, not the broader
+      // backend (e.g. an old proxy stripping `text/event-stream`).
+      if (ac.signal.aborted) {
+        setIsPending(false);
+        return;
+      }
+      const isFatal = err instanceof FatalStreamError;
+      try {
+        await runFallbackJsonQuery();
+      } catch (jsonErr) {
+        // Both paths failed — surface the JSON error (it carries the
+        // structured `detail` from FastAPI). The FatalStreamError is
+        // logged below but not shown; otherwise the banner would say
+        // "RAG stream failed: 500 ..." which is less actionable than
+        // axios's "Network Error" / "request failed with status 502".
+        if (isFatal) {
+          console.warn('Stream open failed; JSON fallback also failed', err);
+        }
+        setStreamError(getErrorMessage(jsonErr));
+      } finally {
+        setIsPending(false);
+        abortRef.current = null;
+      }
+    }
+  }, [cancelInFlight, paperId, queryText, runFallbackJsonQuery]);
+
+  // Cancel any in-flight stream when the component unmounts. Without
+  // this an Explain expansion left open during navigation would keep
+  // streaming bytes the user will never see.
+  useEffect(() => {
+    return () => {
+      cancelInFlight();
+    };
+  }, [cancelInFlight]);
 
   const handleToggle = () => {
     const next = !open;
     setOpen(next);
     // Fire on first expand only if we haven't fetched yet.
-    if (next && !data && !isPending) {
-      askRag();
+    if (
+      next &&
+      !answerText &&
+      !citations.length &&
+      !isPending &&
+      !streamError
+    ) {
+      void runStream();
     }
   };
 
   const handleRegenerate = () => {
     setSelectedCitation(null);
-    askRag();
+    void runStream();
   };
 
   // CRITIQUE-r2-cycle2.md #3 — memoise the citation-close handler so
   // CitationPanel's keydown/mousedown useEffects don't re-attach
-  // document listeners on every ExplainPanel render. `setSelectedCitation`
-  // from useState is stable across renders so the empty deps are correct.
+  // document listeners on every ExplainPanel render.
   const handleCloseCitation = useCallback(() => {
     setSelectedCitation(null);
   }, []);
+
+  const hasContent = answerText.length > 0 || citations.length > 0;
 
   return (
     <div className="explain-panel">
@@ -97,32 +184,31 @@ export function ExplainPanel({
 
       {open && (
         <div className="explain-panel__body" data-testid="explain-panel-body">
-          {isPending && (
+          {isPending && !answerText && (
             <div
               className="explain-panel__loading"
               role="status"
               aria-label="Loading explanation"
             >
-              Generating explanation...
+              {retrievedReady
+                ? 'Generating explanation...'
+                : 'Retrieving passages...'}
             </div>
           )}
 
-          {error && !isPending && (
-            <ErrorBanner
-              message={getErrorMessage(error)}
-              variant="error"
-            />
+          {streamError && !isPending && (
+            <ErrorBanner message={streamError} variant="error" />
           )}
 
-          {data && !isPending && (
+          {(answerText || citations.length > 0) && (
             <>
-              <div className="explain-panel__answer">{data.answer}</div>
-              {data.citations.length > 0 && (
+              <div className="explain-panel__answer">{answerText}</div>
+              {citations.length > 0 && (
                 <div
                   className="explain-panel__citations"
                   aria-label="Citation chips"
                 >
-                  {data.citations.map((citation, idx) => (
+                  {citations.map((citation, idx) => (
                     <button
                       key={`${citation.chunk_id}-${idx}`}
                       type="button"
@@ -138,16 +224,19 @@ export function ExplainPanel({
                   ))}
                 </div>
               )}
-              <div className="explain-panel__actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={handleRegenerate}
-                >
-                  Regenerate
-                </button>
-              </div>
             </>
+          )}
+
+          {(hasContent || streamError) && !isPending && (
+            <div className="explain-panel__actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleRegenerate}
+              >
+                Regenerate
+              </button>
+            </div>
           )}
 
           {selectedCitation && (
@@ -162,106 +251,10 @@ export function ExplainPanel({
   );
 }
 
-interface CitationPanelProps {
-  citation: RAGCitation;
-  onClose: () => void;
-}
-
-// CitationPanel — side panel surface for one citation. R3 will turn
-// this into a richer passage-view that pulls the full chunk text
-// (currently we only have the short `quote` the LLM emitted; that
-// keeps the chip click instantaneous, no extra API call).
-//
-// CRITIQUE-r2.md #4 — wired Escape-key and outside-click dismissal in
-// addition to the explicit close button. The role="dialog" element is
-// non-modal (the rest of the page stays interactive), so we follow
-// the WAI-ARIA APG non-modal-dialog pattern: Escape closes, clicks
-// outside the dialog close, focus moves to the close button on open.
-function CitationPanel({ citation, onClose }: CitationPanelProps) {
-  const panelRef = useRef<HTMLElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  // Escape-key dismissal. Effect cleanup removes the listener so we
-  // don't leak across CitationPanel mounts when the user opens chips
-  // in quick succession.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  // Outside-click dismissal. Uses `mousedown` (not `click`) so the
-  // panel closes before any click target outside it fires — feels
-  // snappier and avoids racing with citation-chip re-renders.
-  useEffect(() => {
-    const onClick = (e: MouseEvent) => {
-      const node = panelRef.current;
-      if (!node) return;
-      if (e.target instanceof Node && !node.contains(e.target)) {
-        onClose();
-      }
-    };
-    document.addEventListener('mousedown', onClick);
-    return () => document.removeEventListener('mousedown', onClick);
-  }, [onClose]);
-
-  // Focus the close button when the panel opens AND when the user
-  // switches to a different citation while the panel is still
-  // mounted. CRITIQUE-r2-cycle2.md #2 — the previous empty deps array
-  // only fired on first mount; chip-switches kept focus on whatever
-  // chip the user just clicked. Depending on `citation` re-runs the
-  // effect on every chip change.
-  useEffect(() => {
-    closeBtnRef.current?.focus();
-  }, [citation]);
-
-  return (
-    <aside
-      ref={panelRef}
-      className="citation-panel"
-      role="dialog"
-      aria-label="Citation details"
-    >
-      <header className="citation-panel__header">
-        <span className="citation-panel__meta">
-          Paper {citation.paper_id}
-          {citation.page !== null && citation.page !== undefined
-            ? ` · page ${citation.page}`
-            : ''}
-        </span>
-        <button
-          ref={closeBtnRef}
-          type="button"
-          className="citation-panel__close"
-          onClick={onClose}
-          aria-label="Close citation panel"
-        >
-          &times;
-        </button>
-      </header>
-      <blockquote className="citation-panel__quote">
-        {citation.quote || 'No quote provided.'}
-      </blockquote>
-      <a
-        className="citation-panel__link"
-        href={`/library`}
-        // R3 ships PaperDetailPage; until then we link to /library.
-        // The chunk_id query param is a hint the future detail page
-        // can use to scroll to the cited passage.
-      >
-        Open in library
-      </a>
-    </aside>
-  );
-}
-
-// `error` from useMutation is typed as `unknown` because TanStack
-// Query 5 doesn't constrain the error type. Axios errors carry a
-// `response.data.detail` field that we surface verbatim — the API
-// already speaks a stable contract (`detail` strings) for everything
-// returned by HTTPException.
+// `error` from the JSON fallback is `unknown`. Axios errors carry a
+// `response.data.detail` field that the FastAPI handler emits (the
+// stable contract from R2). Fall back to `Error.message` then to a
+// generic string.
 function getErrorMessage(err: unknown): string {
   const maybeAxios = err as
     | { response?: { data?: { detail?: string } } }

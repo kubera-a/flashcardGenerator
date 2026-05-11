@@ -33,9 +33,14 @@ Architectural contract:
 
 from __future__ import annotations
 
+import json
 import logging
 import struct
+from collections.abc import AsyncIterator
+from typing import Any
 
+import anthropic
+import openai
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
@@ -43,7 +48,7 @@ from backend.db.models import Chunk
 from backend.db.schemas import Citation, RAGAnswer, RAGChunkWithScore
 from backend.services.rag_prompts import build_rag_prompt
 from modules.embedding_interface import EmbeddingInterface
-from modules.llm_interface import LLMInterface
+from modules.llm_interface import LLMInterface, _extract_json_from_response
 
 logger = logging.getLogger(__name__)
 
@@ -377,3 +382,261 @@ def query(
         user_id=user_id,
     )
     return generate_answer(query_text, retrieved, paper_id)
+
+
+# ---------- R3 streaming surface ----------
+#
+# `query_stream` yields a sequence of typed events:
+#
+#   {"type": "retrieved", "data": [<chunk metadata>, ...]}  - exactly one, first
+#   {"type": "token",     "data": "<text chunk>"}           - zero or more
+#   {"type": "citations", "data": [<Citation dict>, ...]}   - exactly one terminal
+#   {"type": "error",     "data": "<message>"}              - exactly one terminal on failure
+#
+# The endpoint layer translates these dicts to SSE `event:` lines via
+# `EventSourceResponse`. Service-layer event dicts stay free of SSE-wire
+# concerns (no `data: ` prefix, no `\n\n` terminator) so the function
+# remains testable as a plain async generator.
+#
+# RETRY CONTRACT (load-bearing — see SURVEY-rag-streaming §Axis B and
+# learning-docs/08-streaming-with-retry-composition.md):
+#
+#   - Pre-stream errors (the request hasn't yielded its first byte yet)
+#     are retried by `_RETRY_LLM` on `_open_anthropic_stream` /
+#     `_open_openai_stream` inside `LLMInterface.stream_generate_completion`.
+#     If retries exhaust pre-stream, the exception surfaces here and we
+#     yield `{"type": "error", ...}` before the very first event - the
+#     caller still sees the typed error event, just with no tokens.
+#
+#   - Mid-stream errors (after at least one token has been yielded to
+#     the SSE consumer) are NOT retried. Wrapping retry around an
+#     already-flushed stream would double-stream to the client or
+#     require buffering the whole answer - either way it defeats
+#     streaming. We catch the exception, yield an `error` event, and
+#     return.
+#
+#   - Anthropic mid-stream errors: the SDK raises `APIStatusError`
+#     with `status_code=200` (known SDK bug #1258) and the real error
+#     type embedded in `exc.body['error']['type']`. We classify via
+#     the body, not the status code.
+#
+#   - Citation hallucination during streaming is NOT a 502 (those
+#     headers have already been flushed). It surfaces as a terminal
+#     `error` event so the frontend can render the partial answer +
+#     a Regenerate affordance.
+
+
+def _classify_anthropic_error(exc: Exception) -> str:
+    """Return a human-readable type tag for an Anthropic mid-stream error.
+
+    Per SURVEY-rag-streaming §Axis B and Anthropic SDK issue #1258,
+    mid-stream errors return HTTP 200 with the real error type in
+    `exc.body['error']['type']`. The status code is wrong; the body
+    type is right. Read the body.
+
+    Defensive: returns `"api_error"` when the body has no usable type,
+    so the caller never crashes on a malformed exception envelope.
+    """
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            t = err.get("type")
+            if isinstance(t, str):
+                return t
+    return "api_error"
+
+
+async def query_stream(
+    db: Session,
+    query_text: str,
+    paper_id: int | None = None,
+    top_k: int | None = None,
+    user_id: int = 1,
+) -> AsyncIterator[dict[str, Any]]:
+    """End-to-end streaming orchestrator.
+
+    Yields typed event dicts the SSE route translates to wire frames.
+    See the long module-level comment above for the event contract and
+    the retry contract.
+
+    Mirrors `query(...)` for retrieval + default top_k resolution. The
+    LLM call switches from `generate_structured_output` (blocking) to
+    `stream_generate_completion` (token-by-token). Citation validation
+    happens after the stream completes by parsing the accumulated JSON
+    text — same fail-fast rule, just at the end instead of upfront.
+
+    Args:
+        db: SQLAlchemy session.
+        query_text: User question.
+        paper_id: Optional single-paper scope. `None` = cross-library.
+        top_k: Override the default; service trusts the value.
+        user_id: Multi-user owner; default 1 in v1.
+
+    Yields:
+        Event dicts of shape `{type, data}`. See module-level comment.
+    """
+    resolved_top_k = top_k if top_k is not None else (
+        DEFAULT_TOP_K_SINGLE_PAPER
+        if paper_id is not None
+        else DEFAULT_TOP_K_CROSS_LIBRARY
+    )
+
+    # Retrieval is synchronous - the only async surface is the LLM
+    # stream. Surfacing retrieved chunks first lets the frontend paint
+    # citation skeletons in the ~50-200 ms before the first token.
+    try:
+        retrieved = retrieve(
+            db,
+            query=query_text,
+            paper_id=paper_id,
+            top_k=resolved_top_k,
+            user_id=user_id,
+        )
+    except Exception as exc:  # noqa: BLE001 — surfacing all retrieval failures
+        logger.exception("RAG retrieve failed")
+        yield {"type": "error", "data": f"retrieval_error: {exc}"}
+        return
+
+    # Emit retrieved metadata so the frontend can render citation
+    # skeletons / paper-attribution before tokens arrive. We don't ship
+    # the full chunk text here (each chunk can be 500+ tokens) — the
+    # quote in the final citations event is the user-visible passage.
+    yield {
+        "type": "retrieved",
+        "data": [
+            {
+                "chunk_id": c.chunk_id,
+                "paper_id": c.paper_id,
+                "page_start": c.page_start,
+                "page_end": c.page_end,
+            }
+            for c in retrieved
+        ],
+    }
+
+    user_prompt, system_prompt, _output_format = build_rag_prompt(
+        query_text, retrieved, paper_id
+    )
+
+    # We need the FULL LLM output as a single JSON blob for citation
+    # validation - but we want to stream individual text deltas to the
+    # client as they arrive for TTFT. Accumulate while yielding.
+    accumulated = ""
+    tokens_yielded = 0
+
+    llm = LLMInterface()
+    try:
+        async for chunk in llm.stream_generate_completion(
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+        ):
+            accumulated += chunk
+            tokens_yielded += 1
+            yield {"type": "token", "data": chunk}
+    except anthropic.APIStatusError as exc:
+        # Anthropic SDK quirk: mid-stream errors arrive as
+        # APIStatusError with status_code=200. The real type is in the
+        # body (see _classify_anthropic_error). Issue #1258 in the SDK.
+        err_type = _classify_anthropic_error(exc)
+        logger.warning(
+            "RAG stream Anthropic mid-stream error: type=%s tokens_yielded=%d",
+            err_type,
+            tokens_yielded,
+        )
+        yield {
+            "type": "error",
+            "data": f"upstream_error: {err_type}",
+        }
+        return
+    except (
+        anthropic.RateLimitError,
+        anthropic.APIConnectionError,
+        anthropic.InternalServerError,
+        openai.RateLimitError,
+        openai.APIConnectionError,
+        openai.InternalServerError,
+        openai.APIError,
+    ) as exc:
+        # Typed pre-stream / mid-stream errors. The `_RETRY_LLM` policy
+        # on the open coroutine already exhausted its budget before this
+        # surfaces; we don't retry again.
+        logger.warning(
+            "RAG stream LLM error: %s tokens_yielded=%d",
+            type(exc).__name__,
+            tokens_yielded,
+        )
+        yield {
+            "type": "error",
+            "data": f"upstream_error: {type(exc).__name__}",
+        }
+        return
+    except Exception as exc:  # noqa: BLE001
+        # Last-resort catch so a programmer error in the streaming
+        # pipeline (e.g. JSON-parsing in the LLM call) doesn't bring
+        # down the SSE connection without telling the client.
+        logger.exception("RAG stream unexpected error")
+        yield {
+            "type": "error",
+            "data": f"unexpected_error: {type(exc).__name__}: {exc}",
+        }
+        return
+
+    # Stream complete - parse the accumulated text as the JSON the
+    # citation-first prompt instructed the model to emit. If the model
+    # refused to emit JSON (or emitted something unparseable), surface
+    # an error event rather than half-rendering.
+    try:
+        parsed = _extract_json_from_response(accumulated)
+    except json.JSONDecodeError as exc:
+        logger.warning("RAG stream parse failure: %s", exc)
+        yield {
+            "type": "error",
+            "data": "parse_error: LLM did not emit valid JSON",
+        }
+        return
+
+    retrieved_ids = {c.chunk_id for c in retrieved}
+    bad = validate_citations(parsed, retrieved_ids)
+    if bad:
+        # Hallucinated chunk_id mid-stream — can't return HTTP 502 since
+        # headers were flushed at the first `retrieved` event. Surface
+        # as a terminal error event; the frontend treats this the same
+        # way it treats other terminal errors (Regenerate available).
+        logger.warning(
+            "RAG stream citation hallucination: bad=%s retrieved=%s",
+            bad,
+            sorted(retrieved_ids),
+        )
+        yield {
+            "type": "error",
+            "data": (
+                f"citation_hallucination: LLM emitted chunk_ids "
+                f"not in retrieved set: {bad}"
+            ),
+        }
+        return
+
+    # Validation passed — build the typed citations payload and emit it
+    # as the terminal event. Same Citation envelope as the JSON endpoint.
+    retrieved_by_chunk = {c.chunk_id: c for c in retrieved}
+    citations: list[dict[str, Any]] = []
+    for c in parsed.get("citations") or []:
+        cid = c["chunk_id"]
+        retrieved_chunk = retrieved_by_chunk[cid]
+        pid = c.get("paper_id")
+        if not isinstance(pid, int):
+            pid = retrieved_chunk.paper_id
+        page = c.get("page")
+        if not isinstance(page, int):
+            page = retrieved_chunk.page_start
+        citations.append(
+            {
+                "chunk_id": cid,
+                "paper_id": pid,
+                "page": page,
+                "quote": str(c.get("quote", "")),
+            }
+        )
+
+    yield {"type": "citations", "data": citations}
