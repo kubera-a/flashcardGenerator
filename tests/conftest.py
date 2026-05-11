@@ -140,6 +140,16 @@ def set_test_api_keys(monkeypatch):
     monkeypatch.setattr("config.settings.ANTHROPIC_API_KEY", "test-anthropic-key")
     monkeypatch.setattr("modules.llm_interface.OPENAI_API_KEY", "test-openai-key")
     monkeypatch.setattr("modules.llm_interface.ANTHROPIC_API_KEY", "test-anthropic-key")
+    # modules.embedding_interface imports OPENAI_API_KEY at module load
+    # (same `from config.settings import ...` pattern as llm_interface), so
+    # the same double-patch is required. Guarded with `raising=False` so
+    # tests that don't import embedding_interface don't fail when the
+    # module hasn't been loaded yet.
+    monkeypatch.setattr(
+        "modules.embedding_interface.OPENAI_API_KEY",
+        "test-openai-key",
+        raising=False,
+    )
 
 
 @pytest.fixture(autouse=True)

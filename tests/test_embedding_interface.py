@@ -1,0 +1,125 @@
+"""
+Tests for `modules.embedding_interface.EmbeddingInterface`.
+
+Mirrors the `tests/test_llm_interface.py` style: pure construction
+tests + SDK-mocked tests. No network calls.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import httpx
+import openai
+import pytest
+
+from config.settings import EMBEDDING_CONFIG
+from modules.embedding_interface import EmbeddingInterface
+
+
+def _make_openai_rate_limit_error() -> openai.RateLimitError:
+    response = httpx.Response(
+        status_code=429, request=httpx.Request("POST", "https://api.example/v1")
+    )
+    return openai.RateLimitError(
+        message="rate limited",
+        response=response,
+        body={"error": {"type": "rate_limit_error"}},
+    )
+
+
+def test_embedding_config_importable_with_openai_at_1536():
+    """EMBEDDING_CONFIG has the expected openai stanza at full 1536 dims."""
+    assert "openai" in EMBEDDING_CONFIG
+    assert EMBEDDING_CONFIG["openai"]["dimensions"] == 1536
+    assert EMBEDDING_CONFIG["openai"]["default_model"] == "text-embedding-3-small"
+
+
+def test_init_requires_known_provider():
+    """Unknown provider raises ValueError before any client construction."""
+    with pytest.raises(ValueError, match="Unsupported embedding provider"):
+        EmbeddingInterface(provider="unknown_provider")
+
+
+def test_init_constructs_openai_client(monkeypatch):
+    """Constructor builds an OpenAI client; respects the timeout from settings."""
+    captured_kwargs: dict = {}
+
+    def _fake_openai(**kwargs):
+        captured_kwargs.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("modules.embedding_interface.openai.OpenAI", _fake_openai)
+    EmbeddingInterface(provider="openai")
+    assert captured_kwargs["api_key"] == "test-openai-key"
+    # timeout is an httpx.Timeout instance, not a number
+    assert "timeout" in captured_kwargs
+
+
+def test_embed_empty_list_returns_empty_no_api_call(monkeypatch):
+    """Empty input skips the API call entirely."""
+    fake_client = MagicMock()
+    monkeypatch.setattr(
+        "modules.embedding_interface.openai.OpenAI", lambda **_kw: fake_client
+    )
+    ei = EmbeddingInterface(provider="openai")
+    assert ei.embed([]) == []
+    fake_client.embeddings.create.assert_not_called()
+
+
+def test_embed_returns_vectors_in_order(monkeypatch):
+    """Embed returns a list of float-lists in input order."""
+    fake_client = MagicMock()
+    fake_client.embeddings.create.return_value = MagicMock(
+        data=[
+            MagicMock(embedding=[0.1, 0.2, 0.3]),
+            MagicMock(embedding=[0.4, 0.5, 0.6]),
+        ]
+    )
+    monkeypatch.setattr(
+        "modules.embedding_interface.openai.OpenAI", lambda **_kw: fake_client
+    )
+    ei = EmbeddingInterface(provider="openai")
+    result = ei.embed(["hello", "world"])
+    assert result == [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    fake_client.embeddings.create.assert_called_once()
+    kwargs = fake_client.embeddings.create.call_args.kwargs
+    assert kwargs["input"] == ["hello", "world"]
+    assert kwargs["dimensions"] == 1536
+    assert kwargs["model"] == "text-embedding-3-small"
+
+
+def test_embed_retries_on_rate_limit_then_success(monkeypatch):
+    """Transient rate-limit retries; second call succeeds via _RETRY_EMBED."""
+    fake_client = MagicMock()
+    err = _make_openai_rate_limit_error()
+    fake_client.embeddings.create.side_effect = [
+        err,
+        MagicMock(data=[MagicMock(embedding=[0.1] * 3)]),
+    ]
+    monkeypatch.setattr(
+        "modules.embedding_interface.openai.OpenAI", lambda **_kw: fake_client
+    )
+    ei = EmbeddingInterface(provider="openai")
+    result = ei.embed(["one"])
+    assert result == [[0.1, 0.1, 0.1]]
+    assert fake_client.embeddings.create.call_count == 2
+
+
+def test_embed_propagates_auth_error_without_retry(monkeypatch):
+    """Permanent errors (e.g. auth) propagate without retry."""
+    fake_client = MagicMock()
+    response = httpx.Response(
+        status_code=401, request=httpx.Request("POST", "https://api.example/v1")
+    )
+    fake_client.embeddings.create.side_effect = openai.AuthenticationError(
+        message="bad key", response=response, body={}
+    )
+    monkeypatch.setattr(
+        "modules.embedding_interface.openai.OpenAI", lambda **_kw: fake_client
+    )
+    ei = EmbeddingInterface(provider="openai")
+    with pytest.raises(openai.AuthenticationError):
+        ei.embed(["x"])
+    # Single attempt — AuthenticationError is not in _RETRY_EMBED's set.
+    assert fake_client.embeddings.create.call_count == 1

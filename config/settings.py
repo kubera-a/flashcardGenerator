@@ -113,6 +113,61 @@ LLM_CONNECT_TIMEOUT_SECONDS: float = float(
     os.getenv("LLM_CONNECT_TIMEOUT_SECONDS", "5.0")
 )
 
+# Embedding configuration — parallel to LLM_CONFIG (NOT an extension).
+#
+# Embedding models live on a different upgrade cadence than chat models
+# and have different params (`dimensions` is meaningless for chat).
+# Folding them into LLM_CONFIG would couple two unrelated lifecycles
+# and complicate the Voyage swap planned for v1.5 (see
+# RAG-DECISIONS.md §2.2 and §4).
+#
+# Default: `openai.text-embedding-3-small` at full 1536 dims. Do NOT
+# truncate to 512 — the prior `SURVEY.md` 512-truncation was for the
+# card-dedupe case, not RAG-query. Gap to `-large` is 3.7% on MTEB
+# retrieval, below the user's 15% threshold (SURVEY-rag-embedding-index
+# §Axis A).
+#
+# Both model name and dimension are env-overridable so a deployment can
+# pin a specific embedding model without code changes — mirrors the
+# OPENAI_MODEL / ANTHROPIC_MODEL pattern for LLM_CONFIG.
+EMBEDDING_CONFIG = {
+    "openai": {
+        "default_model": os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
+        "dimensions": int(os.getenv("OPENAI_EMBEDDING_DIMENSIONS", "1536")),
+    },
+    # Voyage stanza stubbed for v1.5 when Zotero brings non-English papers.
+    # Cross-lingual MIRACL benchmark gap: ~+15% for Voyage-3.5 over
+    # text-embedding-3-small (SURVEY-rag-embedding-index §Axis D).
+    # "voyage": {
+    #     "default_model": "voyage-3.5",
+    #     "dimensions": 1024,
+    # },
+}
+
+# Embedding HTTP timeouts (seconds), mirroring the LLM_* pattern.
+# Embedding requests are much smaller than chat completions (no max_tokens
+# generation), so a 60s request timeout is generous — most batches finish
+# in under a second. Connect timeout matches the LLM side so a dead
+# network surfaces fast.
+EMBEDDING_REQUEST_TIMEOUT_SECONDS: float = float(
+    os.getenv("EMBEDDING_REQUEST_TIMEOUT_SECONDS", "60.0")
+)
+EMBEDDING_CONNECT_TIMEOUT_SECONDS: float = float(
+    os.getenv("EMBEDDING_CONNECT_TIMEOUT_SECONDS", "5.0")
+)
+
+# Bit-quantization escape hatch for 50K–250K corpora (off by default).
+#
+# R0 surfaces the flag so R4 doesn't have to add config — the actual
+# `vec0_bit` companion table + 3× rescore path ships in R4. The trigger
+# to flip the flag is a measured p95 query latency > 30ms or corpus
+# growth past 50K chunks per user. Recall@10 preservation expected at
+# 98.47% per Qdrant's benchmark; calibrated on our corpus via
+# scripts/bench_bit_quantization.py.
+USE_BIT_QUANTIZATION: bool = (
+    os.getenv("USE_BIT_QUANTIZATION", "false").lower() == "true"
+)
+
 # Anki configuration
 ANKI_CONFIG = {
     "default_deck": "Generated::Software_Engineering",
