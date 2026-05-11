@@ -127,8 +127,29 @@ def run_migrations() -> None:
             logger.info("Migration complete: card_images table created")
 
 
+# RAG v1 schema — chunk_embeddings is a sqlite-vec virtual table (vec0
+# module) and cannot be declared via SQLAlchemy's Declarative mapper.
+# Created idempotently in `init_db()` after the ORM tables exist.
+#
+# Dimension matches `EMBEDDING_CONFIG["openai"]["dimensions"]` (1536 for
+# `text-embedding-3-small`). When v1.5 swaps to Voyage at 1024 dims,
+# this DDL needs the matching constant — keep the dimension literal in
+# sync with `config/settings.py` until a config-driven migration is
+# introduced (out of v1 scope per `ROADMAP-RAG.md` line 48).
+_CHUNK_EMBEDDINGS_DDL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0("
+    "chunk_id INTEGER PRIMARY KEY, embedding float[1536])"
+)
+
+
 def init_db() -> None:
-    """Initialize the database by creating all tables."""
+    """Initialize the database by creating all tables.
+
+    Idempotent: running on a fresh DB creates everything; running on a
+    DB with existing M1-M7 tables (sessions, cards, prompt_versions, ...)
+    leaves them alone and creates only what's missing. Same posture as
+    `run_migrations()` — `CREATE TABLE IF NOT EXISTS` semantics.
+    """
     from backend.db.models import Base
 
     Base.metadata.create_all(bind=engine)
@@ -136,6 +157,11 @@ def init_db() -> None:
     # Enable WAL mode for concurrent read/write access
     with engine.connect() as conn:
         conn.execute(text("PRAGMA journal_mode=WAL"))
+        # Create the sqlite-vec virtual table for RAG v1. Idempotent
+        # via IF NOT EXISTS so re-running init_db() on an existing DB
+        # is a no-op for this table (matching the rest of the
+        # migration pattern in run_migrations()).
+        conn.execute(text(_CHUNK_EMBEDDINGS_DDL))
         conn.commit()
 
     # Run migrations for existing databases

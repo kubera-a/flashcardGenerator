@@ -170,6 +170,106 @@ class PromptVersion(Base):
     )
 
 
+class Paper(Base):
+    """A long-lived paper in the user's library, ingested via PDF or .bib.
+
+    Lifecycle is independent of `Session`: a `Session` is the short-lived
+    record of one card-generation run, but the same `Paper` may be
+    referenced by zero, one, or many `Session`s over time as the user
+    re-runs card-gen on the same paper with evolving prompts.
+
+    Schema decisions (locked in `RAG-DECISIONS.md` §3):
+
+      - `user_id INTEGER NOT NULL DEFAULT 1` — forward-compat with the
+        v1.5 multi-user migration. Existing single-user installs read
+        `1` transparently.
+      - `source_session_id` is a *nullable* FK to `sessions(id)` with
+        `ON DELETE SET NULL`. Deleting a card-gen session leaves the
+        Paper intact (the user still wants their library); the Paper
+        just "forgets" which session originally uploaded it.
+      - `file_path` is nullable — `.bib` ingest produces metadata-only
+        papers with no PDF on disk.
+    """
+    __tablename__ = "papers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    title: Mapped[str] = mapped_column(Text)
+    # Comma-separated or JSON array of author names. Kept as TEXT so a
+    # `.bib` ingest can dump the original verbatim; structured-query
+    # later if needed.
+    authors: Mapped[str | None] = mapped_column(Text, nullable=True)
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 'upload' | 'bib' | 'zotero' (v1.5). Not an enum at the SQL level
+    # to stay forward-compatible without an ALTER TABLE.
+    source: Mapped[str] = mapped_column(String(50))
+    # JSON-as-TEXT: original filename, bib raw, zotero key. Kept as
+    # JSON column so SQLAlchemy auto-serialises dicts.
+    source_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Nullable FK with ON DELETE SET NULL — see class docstring on the
+    # asymmetric Sessions↔Papers lifecycle.
+    source_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    # Relationships
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="paper", cascade="all, delete-orphan"
+    )
+
+
+class Chunk(Base):
+    """A retrieval unit (one passage of a paper) with an embedding row in `chunk_embeddings`.
+
+    Existentially tied to its parent `Paper` — `ON DELETE CASCADE`
+    removes chunks (and downstream `chunk_embeddings` rows) when the
+    Paper is deleted.
+
+    `embedding_status` tracks the synchronous-embed-on-ingest lifecycle
+    (per `RAG-DECISIONS.md` §2.2): `'pending'` until embeddings are
+    written, `'ready'` after, `'failed'` for the cron-backfill case
+    when the embedding API returned an error. R0 only declares the
+    column; R1 writes the values.
+
+    `embedding_model_version` records which model produced the embedding
+    so v1.5's Voyage swap can re-embed selectively (rows where
+    `embedding_model_version != current_model`).
+    """
+    __tablename__ = "chunks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    paper_id: Mapped[int] = mapped_column(
+        ForeignKey("papers.id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    page_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    token_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # NOT NULL — every chunk records which model embedded it.
+    embedding_model_version: Mapped[str] = mapped_column(String(100))
+    # 'pending' | 'ready' | 'failed'. Default 'pending' so a row created
+    # before the embedding call is in the right state for the
+    # cron-backfill path.
+    embedding_status: Mapped[str] = mapped_column(
+        String(20), default="pending", server_default="pending"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    paper: Mapped["Paper"] = relationship(back_populates="chunks")
+
+
 class PromptSuggestion(Base):
     """Stores LLM-generated suggestions for prompt improvements."""
     __tablename__ = "prompt_suggestions"
