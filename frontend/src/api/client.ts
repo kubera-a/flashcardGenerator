@@ -184,8 +184,14 @@ export const papersApi = {
   // R4 — Find related papers (per-card affordance).
   // Body: {query, top_k?}. Response: {items: RelatedPaperItem[]}.
   // Backend default top_k=3 (mirrors Explain's single-paper top_k).
-  findRelated: (body: RelatedPapersBody) =>
-    api.post('/papers/related', body),
+  //
+  // CRITIQUE-r4 #3 — optional AbortSignal so `RelatedPapersChip` can
+  // cancel an in-flight request on unmount (same cleanup contract as
+  // ExplainPanel's stream). Axios surfaces `signal.abort()` as a
+  // `CanceledError` (subclass of Error) that callers can either rethrow
+  // or filter via `axios.isCancel`.
+  findRelated: (body: RelatedPapersBody, signal?: AbortSignal) =>
+    api.post('/papers/related', body, { signal }),
 };
 
 // RAG API (R2) — non-streaming surface. The streaming variant ships

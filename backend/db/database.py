@@ -339,6 +339,44 @@ def init_db() -> None:
         if USE_BIT_QUANTIZATION:
             conn.execute(text(_chunk_embeddings_bit_ddl(expected_dim)))
             conn.execute(text(_CHUNK_EMBEDDINGS_BIT_DELETE_TRIGGER))
+            # CRITIQUE-r4 #1 — bit-quantization populate gap.
+            #
+            # `paper_service` only writes to `chunk_embeddings`; the bit
+            # companion table is populated by a separate backfill chore
+            # (v1.5 — see REVIEW-R4-hardening.md §13 production-deltas).
+            # If the flag is flipped on a corpus that was ingested with
+            # the flag off, the bit table is empty and
+            # `_retrieve_bit_quantized` would silently return zero rows
+            # without this signal.
+            #
+            # Detect the gap at startup and log a LOUD warning so the
+            # operator sees it before the first query returns an empty
+            # answer. The runtime fallback in `_retrieve_bit_quantized`
+            # is the second guard for the per-query path.
+            float_count = (
+                conn.execute(
+                    text("SELECT count(*) FROM chunk_embeddings")
+                ).scalar()
+                or 0
+            )
+            bit_count = (
+                conn.execute(
+                    text("SELECT count(*) FROM chunk_embeddings_bit")
+                ).scalar()
+                or 0
+            )
+            if float_count > 0 and bit_count < float_count:
+                logger.warning(
+                    "USE_BIT_QUANTIZATION=true but chunk_embeddings_bit is "
+                    "under-populated: %d float rows vs %d bit rows. "
+                    "retrieve() will fall back to the float32 path when "
+                    "the bit table is empty for the user's chunks. Run "
+                    "the v1.5 backfill (scripts/backfill_bit_quantization.py "
+                    "— to be added) before relying on this flag in "
+                    "production. See REVIEW-R4-hardening.md §13.",
+                    float_count,
+                    bit_count,
+                )
         conn.commit()
 
     # Run migrations for existing databases

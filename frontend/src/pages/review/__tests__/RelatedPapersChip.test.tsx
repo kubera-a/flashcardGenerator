@@ -90,11 +90,17 @@ describe('RelatedPapersChip', () => {
     );
 
     await waitFor(() => {
-      expect(papersApi.findRelated).toHaveBeenCalledWith({
-        query:
-          'What is multi-head attention?\nHeads attend to different subspaces.',
-        top_k: 3,
-      });
+      // CRITIQUE-r4 #3 — the call now threads an AbortSignal as the
+      // second arg. Match the body argument explicitly; the signal is
+      // an AbortSignal instance, so we use `expect.any(AbortSignal)`.
+      expect(papersApi.findRelated).toHaveBeenCalledWith(
+        {
+          query:
+            'What is multi-head attention?\nHeads attend to different subspaces.',
+          top_k: 3,
+        },
+        expect.any(AbortSignal),
+      );
     });
 
     // Popover renders.
@@ -237,6 +243,151 @@ describe('RelatedPapersChip', () => {
     expect(
       screen.queryByTestId('related-papers-popover'),
     ).not.toBeInTheDocument();
+  });
+
+  // CRITIQUE-r4 #3 — RelatedPapersChip must abort the in-flight fetch
+  // when the card unmounts mid-request. Without this guard the request
+  // continued silently and React warned about state-on-unmounted-component
+  // under strict mode.
+  it('aborts the in-flight request when the chip unmounts', async () => {
+    const abortSpy = vi.fn();
+    vi.mocked(papersApi.findRelated).mockImplementation(
+      async (_body, signal) => {
+        signal?.addEventListener('abort', abortSpy);
+        // Never resolve — simulate an in-flight call.
+        return new Promise(() => {});
+      },
+    );
+
+    const { user, unmount } = renderWithProvidersAndUser(
+      <RelatedPapersChip cardFront="Q" cardBack="A" />,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /^find related papers$/i }),
+    );
+
+    await waitFor(() => {
+      expect(papersApi.findRelated).toHaveBeenCalled();
+    });
+
+    unmount();
+    expect(abortSpy).toHaveBeenCalled();
+  });
+
+  // CRITIQUE-r4 #6 — Escape dismisses the popover and returns focus to
+  // the trigger, mirroring the CitationPanel non-modal disclosure
+  // pattern that ExplainPanel + AskLibraryPage already share.
+  it('closes the popover when Escape is pressed', async () => {
+    vi.mocked(papersApi.findRelated).mockResolvedValueOnce(
+      mockAxiosResponse({
+        items: [
+          {
+            paper_id: 1,
+            title: 'P',
+            authors: null,
+            year: null,
+            score: 0.1,
+            best_chunk_id: 1,
+            page_start: null,
+            snippet: 's',
+          },
+        ],
+      }),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <RelatedPapersChip cardFront="Q" cardBack="A" />,
+    );
+
+    const trigger = screen.getByRole('button', {
+      name: /^find related papers$/i,
+    });
+    await user.click(trigger);
+    expect(
+      await screen.findByTestId('related-papers-popover'),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    expect(
+      screen.queryByTestId('related-papers-popover'),
+    ).not.toBeInTheDocument();
+    // Trigger is back in its collapsed state.
+    expect(
+      screen.getByRole('button', { name: /^find related papers$/i }),
+    ).toBeInTheDocument();
+  });
+
+  // CRITIQUE-r4 #6 — mousedown outside the popover dismisses it.
+  it('closes the popover on outside click', async () => {
+    vi.mocked(papersApi.findRelated).mockResolvedValueOnce(
+      mockAxiosResponse({
+        items: [
+          {
+            paper_id: 1,
+            title: 'P',
+            authors: null,
+            year: null,
+            score: 0.1,
+            best_chunk_id: 1,
+            page_start: null,
+            snippet: 's',
+          },
+        ],
+      }),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <div>
+        <button type="button" data-testid="outside-button">
+          outside
+        </button>
+        <RelatedPapersChip cardFront="Q" cardBack="A" />
+      </div>,
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /^find related papers$/i }),
+    );
+    expect(
+      await screen.findByTestId('related-papers-popover'),
+    ).toBeInTheDocument();
+
+    // mousedown outside dismisses (CitationPanel parity).
+    await user.click(screen.getByTestId('outside-button'));
+
+    expect(
+      screen.queryByTestId('related-papers-popover'),
+    ).not.toBeInTheDocument();
+  });
+
+  // CRITIQUE-r4 #6 — the trigger's `aria-controls` must point at the
+  // popover's id so assistive tech can navigate from the disclosure
+  // button to the disclosed region.
+  it('wires aria-controls between the trigger and the popover', async () => {
+    vi.mocked(papersApi.findRelated).mockResolvedValueOnce(
+      mockAxiosResponse({ items: [] }),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <RelatedPapersChip cardFront="Q" cardBack="A" />,
+    );
+
+    const trigger = screen.getByRole('button', {
+      name: /^find related papers$/i,
+    });
+    expect(trigger).toHaveAttribute('aria-controls');
+    const controlsId = trigger.getAttribute('aria-controls');
+    expect(controlsId).toBeTruthy();
+
+    await user.click(trigger);
+
+    const popover = await screen.findByTestId('related-papers-popover');
+    expect(popover).toHaveAttribute('id', controlsId!);
+    // Region role + accessible name for AT.
+    expect(popover).toHaveAttribute('role', 'region');
+    expect(popover).toHaveAttribute('aria-label', 'Related papers');
   });
 });
 

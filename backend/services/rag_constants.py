@@ -37,22 +37,29 @@ MAX_TOP_K = 20
 # chunks rank 20x deeper than the global top in distance space.
 PAPER_ID_OVERFETCH_MULTIPLIER = 20
 
-# Cap calibrated so the multiplier holds at the upper bound of valid
-# `top_k`. The route layer caps `top_k` at MAX_TOP_K (20), so
-# `20 * PAPER_ID_OVERFETCH_MULTIPLIER = 400` is the largest knn_k the
-# service will ever request from vec0. Setting PAPER_ID_OVERFETCH_MAX
-# below 400 would silently degrade the effective multiplier at
-# top_k=20 (CRITIQUE-r2-cycle2.md #5). Flat-KNN over a v1-scale
-# (<=50K-chunk) corpus at k=400 is still single-digit milliseconds, so
-# the raised cap has no perf cost.
-PAPER_ID_OVERFETCH_MAX = 400
-
 # Find-related-papers over-fetch. The product surface is "top-N papers"
 # rather than "top-N chunks", so we want to see many chunks per paper
 # (so aggregation can prefer papers with multiple relevant passages)
-# rather than chase the absolute nearest chunks. 30x top_k caps at
-# PAPER_ID_OVERFETCH_MAX so a top_k=20 query is still bounded.
+# rather than chase the absolute nearest chunks. Calibrated cap below
+# honours the full 30× multiplier at the top_k=20 route ceiling.
 RELATED_PAPERS_OVERFETCH_MULTIPLIER = 30
+
+# Cap calibrated so the LARGEST multiplier in use holds at the upper
+# bound of valid `top_k`. The route layer caps `top_k` at MAX_TOP_K
+# (20), so the cap must be at least
+# `MAX_TOP_K * max(PAPER_ID_OVERFETCH_MULTIPLIER, RELATED_PAPERS_OVERFETCH_MULTIPLIER)`.
+#
+# CRITIQUE-r2-cycle2 #5 raised this to 400 when the only multiplier was
+# 20×. CRITIQUE-r4 #2 caught that the new 30× related-papers multiplier
+# silently degraded to 20× at top_k=20 because 600 > 400 → was clamped
+# to 400. Cap now derives from the multipliers so adding a new one
+# automatically lifts the ceiling. Flat-KNN over a v1-scale (≤50K-chunk)
+# corpus at k=600 is still single-digit milliseconds, so the higher cap
+# has no perf cost.
+PAPER_ID_OVERFETCH_MAX = MAX_TOP_K * max(
+    PAPER_ID_OVERFETCH_MULTIPLIER,
+    RELATED_PAPERS_OVERFETCH_MULTIPLIER,
+)  # = 20 * 30 = 600
 
 
 # Bit-quantization rescore: when USE_BIT_QUANTIZATION is on, we pull

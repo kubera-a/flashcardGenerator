@@ -211,6 +211,33 @@ def retrieve(
             user_id=user_id,
             paper_id=paper_id,
         )
+        # CRITIQUE-r4 #1 — bit-quantization populate gap (runtime guard).
+        #
+        # If the bit table is empty (or under-populated for this user's
+        # chunks), the coarse CTE returns zero rows and we get an empty
+        # result for what would have been a non-empty float32 query.
+        # Detect that case and fall back to the float32 path so the
+        # user sees results — and log a warning so operators notice.
+        # init_db() emits a louder one-shot startup warning; this is
+        # the per-query safety net.
+        if not rows:
+            float_rows = _retrieve_float32(
+                db,
+                query_bytes=query_bytes,
+                top_k=top_k,
+                knn_k=knn_k,
+                user_id=user_id,
+                paper_id=paper_id,
+            )
+            if float_rows:
+                logger.warning(
+                    "Bit-quantization path returned zero rows but float32 "
+                    "returned %d. Falling back. The chunk_embeddings_bit "
+                    "table is likely under-populated — run the v1.5 "
+                    "backfill (see REVIEW-R4-hardening.md §13).",
+                    len(float_rows),
+                )
+                rows = float_rows
     else:
         rows = _retrieve_float32(
             db,

@@ -705,6 +705,51 @@ export function useRagStreamWithFallback(
 
 ExplainPanel and AskLibraryPage would shrink to a few dozen lines each.
 
+### Bit-quantization backfill plan (CRITIQUE-r4 #1 — added during review-loop Cycle 1)
+
+The R4 implementation surfaced a populate gap: `_retrieve_bit_quantized`
+reads from `chunk_embeddings_bit`, but `paper_service` ingestion only
+inserts into `chunk_embeddings`. Flipping `USE_BIT_QUANTIZATION=true` on
+a corpus ingested with the flag off would silently return zero results
+for every query — the coarse bit-MATCH would find no rows.
+
+The R4 review-loop Cycle 1 fix landed TWO guards (a startup warning + a
+runtime fallback in `retrieve()`) so the gap can't silently degrade the
+user experience. The full backfill remains a v1.5 operational chore:
+
+**v1.5 deliverables:**
+
+1. `scripts/backfill_bit_quantization.py` — script that:
+   - Reads every `chunk_id` in `chunk_embeddings` whose corresponding
+     row is missing from `chunk_embeddings_bit`.
+   - For each missing chunk, runs `INSERT INTO chunk_embeddings_bit(chunk_id, embedding) SELECT chunk_id, vec_quantize_binary(embedding) FROM chunk_embeddings WHERE chunk_id = :cid`.
+   - Logs progress (chunks/sec, ETA) and emits a final reconciliation
+     report (`{float_count, bit_count, delta_after_run}`).
+   - Idempotent: safe to run on a partially-backfilled corpus.
+
+2. Wire backfill into `paper_service.create_paper_from_pdf` /
+   `embed_chunks_for_paper` when the flag is on, so newly-ingested
+   chunks land in both tables atomically. This closes the gap for
+   future ingests without needing the backfill script.
+
+3. CI/integration test: with the flag on, an ingest must land rows in
+   both tables; a retrieve must succeed via the bit path (not the
+   fallback warning).
+
+**R4 review-loop Cycle 1 guards (NOT a substitute for the backfill,
+just a safety net):**
+
+- `init_db()` emits a `WARNING` at startup when the flag is on and the
+  bit table is under-populated relative to the float table. Operators
+  see this in their logs before the first query returns empty.
+- `retrieve()` detects an empty bit-path result and falls back to the
+  float32 path, logging a per-query `WARNING` so the issue is visible
+  even if the startup warning was missed. The user sees the correct
+  results; the operator sees the signal.
+
+Once the backfill is run and the two tables are in sync, both guards
+become silent no-ops (zero perf cost).
+
 ## 13. Consequences & known follow-ups
 
 **Acceptance-criteria status (from Section 3):**

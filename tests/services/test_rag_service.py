@@ -544,10 +544,12 @@ class TestQuery:
             return original_execute(stmt, params or {}, **kwargs)
 
         monkeypatch.setattr(db_session, "execute", _spy_execute)
-        monkeypatch.setattr(
-            "backend.services.rag_service._use_bit_quantization",
-            lambda: False,
-        )
+        # CRITIQUE-r4 #5 — monkeypatch the setting (not the indirection
+        # function) so the full wiring (config.settings →
+        # _use_bit_quantization → SQL branch) is exercised end-to-end.
+        # Patching the function directly masked whether the indirection
+        # actually reads settings.
+        monkeypatch.setattr("config.settings.USE_BIT_QUANTIZATION", False)
 
         # Seed a minimal corpus so retrieve() reaches the SQL layer.
         paper = _make_paper_with_chunks(
@@ -628,10 +630,9 @@ class TestQuery:
             return original_execute(stmt, params or {}, **kwargs)
 
         monkeypatch.setattr(db_session, "execute", _spy_execute)
-        monkeypatch.setattr(
-            "backend.services.rag_service._use_bit_quantization",
-            lambda: True,
-        )
+        # CRITIQUE-r4 #5 — monkeypatch the setting, not the indirection
+        # function. This exercises the full config → service → SQL wire.
+        monkeypatch.setattr("config.settings.USE_BIT_QUANTIZATION", True)
 
         fake = MagicMock()
         fake.embed.return_value = [v]
@@ -670,6 +671,76 @@ class TestQuery:
             "config.settings.USE_BIT_QUANTIZATION", True
         )
         assert _rag._use_bit_quantization() is True
+
+    def test_bit_path_falls_back_to_float32_when_bit_table_empty(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r4 #1 — runtime guard for the populate gap.
+
+        When `USE_BIT_QUANTIZATION=true` but the bit companion table is
+        empty (e.g., the flag was flipped on a corpus ingested with the
+        flag off, and the v1.5 backfill hasn't run), the bit MATCH
+        returns zero rows. The fallback in `retrieve()` re-runs the
+        query against the float32 table so the user sees results, and
+        a WARNING is logged so operators notice.
+        """
+        from sqlalchemy import text as _text
+
+        # Create an EMPTY bit companion table.
+        db_session.execute(
+            _text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings_bit "
+                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+            )
+        )
+        db_session.commit()
+
+        # Populate the float32 table — this is the "ingested before flag"
+        # scenario.
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "Gap", "source": "upload", "file_path": "/tmp/g.pdf"},
+            ["only-float"],
+        )
+        v = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(db_session, [(paper.chunks[0].id, v)])
+
+        monkeypatch.setattr("config.settings.USE_BIT_QUANTIZATION", True)
+
+        fake = MagicMock()
+        fake.embed.return_value = [v]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        # Spy on the logger directly so the assertion doesn't depend on
+        # pytest's caplog propagation (which can flake when earlier
+        # tests reconfigure root-logger handlers). Capturing via a
+        # patched `logger.warning` is robust to that.
+        warnings_emitted: list[str] = []
+        from backend.services import rag_service as _rag
+        original_warning = _rag.logger.warning
+
+        def _capture(msg, *args, **kwargs):
+            try:
+                warnings_emitted.append(msg % args if args else msg)
+            except Exception:
+                warnings_emitted.append(str(msg))
+            return original_warning(msg, *args, **kwargs)
+
+        monkeypatch.setattr(_rag.logger, "warning", _capture)
+        results = rag_service.retrieve(db_session, query="x", top_k=1)
+
+        # Fallback delivered the user-visible chunk that the bit path
+        # would have missed.
+        assert len(results) == 1
+        assert results[0].chunk_id == paper.chunks[0].id
+        # Operator-facing signal fired.
+        assert any(
+            "bit-quantization" in w.lower() or "bit table" in w.lower()
+            for w in warnings_emitted
+        ), f"expected fallback warning; got: {warnings_emitted}"
 
     def test_query_top_k_override_used(self, db_session, monkeypatch):
         """Explicit top_k=1 is respected even when paper_id is set."""
@@ -870,6 +941,65 @@ class TestFindRelatedPapers:
             lambda **_kwargs: fake,
         )
         assert rag_service.find_related_papers(db_session, query="x") == []
+
+    def test_overfetch_cap_honours_related_multiplier_at_top_k_20(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r4 #2 — at top_k=20 the related-papers knn_k must
+        equal `RELATED_PAPERS_OVERFETCH_MULTIPLIER * top_k = 600`. If
+        `PAPER_ID_OVERFETCH_MAX` ever drops below this, the multiplier
+        silently degrades and we surface fewer chunks per paper than
+        the calibration claims.
+        """
+        from backend.services.rag_constants import (
+            PAPER_ID_OVERFETCH_MAX,
+            RELATED_PAPERS_OVERFETCH_MULTIPLIER,
+        )
+
+        # Sanity: the cap holds the full multiplier at the top_k ceiling.
+        assert (
+            PAPER_ID_OVERFETCH_MAX
+            >= 20 * RELATED_PAPERS_OVERFETCH_MULTIPLIER
+        ), (
+            f"PAPER_ID_OVERFETCH_MAX={PAPER_ID_OVERFETCH_MAX} silently "
+            f"degrades RELATED_PAPERS_OVERFETCH_MULTIPLIER="
+            f"{RELATED_PAPERS_OVERFETCH_MULTIPLIER} at top_k=20"
+        )
+
+        # Behavioural test: spy on db.execute to confirm the bound
+        # `knn_k` matches the expected calibration.
+        captured: list[dict] = []
+        original_execute = db_session.execute
+
+        def _spy(stmt, params=None, **kwargs):
+            if params is not None and "knn_k" in (params or {}):
+                captured.append(dict(params))
+            return original_execute(stmt, params or {}, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", _spy)
+
+        v_query = [0.5 / (1536**0.5)] * 1536
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        rag_service.find_related_papers(db_session, query="x", top_k=20)
+
+        assert captured, "find_related_papers did not invoke its SQL"
+        # The single execute that took a knn_k binding is the
+        # find_related_papers SELECT. It should have used the calibrated
+        # max (600 today; the multiplier × top_k).
+        bound_knn = captured[0]["knn_k"]
+        expected = 20 * RELATED_PAPERS_OVERFETCH_MULTIPLIER
+        assert bound_knn == expected, (
+            f"knn_k={bound_knn}, expected {expected} "
+            f"(top_k=20 × {RELATED_PAPERS_OVERFETCH_MULTIPLIER}×). "
+            f"The PAPER_ID_OVERFETCH_MAX cap is silently degrading the "
+            f"related-papers multiplier."
+        )
 
     def test_user_id_filter(self, db_session, monkeypatch):
         """User-1's results don't include user-2's papers."""

@@ -69,12 +69,27 @@ def test_init_constructs_openai_client(monkeypatch):
     assert "timeout" in captured_kwargs
     timeout = captured_kwargs["timeout"]
     assert isinstance(timeout, httpx.Timeout)
-    # `httpx.Timeout`'s repr exposes per-component values; we read them
-    # via attribute access. The four-pool model means `read` is the
-    # request-timeout dimension when `httpx.Timeout(N, connect=C)` is
-    # the constructor form used by `EmbeddingInterface`.
-    assert timeout.read == EMBEDDING_REQUEST_TIMEOUT_SECONDS
+    # CRITIQUE-r4 #8 — compare the FULL Timeout envelope (connect, read,
+    # write, pool), not just two of the four dimensions. `httpx.Timeout`
+    # implements __eq__ across all four components, so this single
+    # assertion catches a future settings drift on any one of them. The
+    # previous form only policed `read` and `connect`, leaving `write`
+    # and `pool` silently free to drift.
+    expected_timeout = httpx.Timeout(
+        EMBEDDING_REQUEST_TIMEOUT_SECONDS,
+        connect=EMBEDDING_CONNECT_TIMEOUT_SECONDS,
+    )
+    assert timeout == expected_timeout, (
+        f"timeout drifted from EMBEDDING_*_TIMEOUT_SECONDS settings: "
+        f"got {timeout!r}, expected {expected_timeout!r}"
+    )
+    # Belt-and-suspenders: all four dimensions match what the settings
+    # specify (the equality above implies this; the attribute checks
+    # are kept as a diagnostic guide for the next reader).
     assert timeout.connect == EMBEDDING_CONNECT_TIMEOUT_SECONDS
+    assert timeout.read == EMBEDDING_REQUEST_TIMEOUT_SECONDS
+    assert timeout.write == EMBEDDING_REQUEST_TIMEOUT_SECONDS
+    assert timeout.pool == EMBEDDING_REQUEST_TIMEOUT_SECONDS
 
 
 def test_embed_empty_list_returns_empty_no_api_call(monkeypatch):
