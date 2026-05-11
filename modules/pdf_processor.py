@@ -107,39 +107,71 @@ class PDFProcessor:
         """
         Clean the extracted text by removing artifacts and standardizing formatting.
 
+        Preserves paragraph breaks (``\\n\\n``) so downstream
+        ``segment_content`` can produce multiple chunks per paper. An
+        earlier implementation did ``" ".join(cleaned_text.split())`` on
+        the joined output, which collapsed *all* whitespace — including
+        paragraph separators — to single spaces. The net effect was that
+        every ingested PDF produced exactly one giant chunk, hiding any
+        retrieval-recall problems behind a single-document case. See
+        ROADMAP-RAG.md R2 P0 + CRITIQUE-r1-cycle2.md #C2-5.
+
+        Strategy:
+
+          1. Split into paragraphs on ``\\n\\n+`` (one or more blank
+             lines).
+          2. Within each paragraph, drop lines that are pure page
+             numbers or short header/footer candidates (the existing
+             heuristic).
+          3. Within each surviving paragraph, collapse interior
+             whitespace (so PDF line-wraps don't produce ragged
+             multi-line chunks) and fix ``"- "`` hyphenation.
+          4. Drop paragraphs that became empty after line-level filtering.
+          5. Re-join with ``\\n\\n`` so paragraph structure survives into
+             ``segment_content``.
+
         Args:
             text: Raw extracted text
 
         Returns:
-            Cleaned text
+            Cleaned text with paragraph breaks preserved.
         """
         if not text:
             return ""
 
-        # Remove page numbers (simple heuristic)
-        lines = text.split("\n")
-        cleaned_lines = []
+        # Split into paragraphs on one or more blank lines. The regex
+        # tolerates pdfminer's occasional triple-newline (varies by
+        # extractor + PDF). `re.split` with `\n\s*\n+` collapses
+        # blank-with-spaces lines too.
+        import re as _re
 
-        for line in lines:
-            # Skip lines that are just numbers (likely page numbers)
-            if line.strip().isdigit():
-                continue
+        paragraphs = _re.split(r"\n\s*\n+", text)
+        cleaned_paragraphs: list[str] = []
+        for para in paragraphs:
+            # Per-line filter: drop pure-digit lines (page numbers) and
+            # very short non-empty lines (likely headers/footers).
+            kept_lines: list[str] = []
+            for line in para.split("\n"):
+                stripped = line.strip()
+                if stripped.isdigit():
+                    continue
+                if stripped and len(stripped) < 10:
+                    continue
+                kept_lines.append(line)
 
-            # Skip header/footer candidates (short lines at the top/bottom of pages)
-            if len(line.strip()) < 10 and line.strip():
-                continue
+            # Re-join the kept lines and collapse interior whitespace
+            # so a line-wrapped sentence becomes one space-delimited
+            # run, without bleeding across the (already-detected)
+            # paragraph break.
+            collapsed = " ".join(" ".join(kept_lines).split())
+            # Fix common PDF extraction issue: end-of-line hyphenation
+            # ("hy-\nphenation") was joined with a space above, leaving
+            # "hy- phenation". Strip that so the word reads correctly.
+            collapsed = collapsed.replace("- ", "")
+            if collapsed:
+                cleaned_paragraphs.append(collapsed)
 
-            cleaned_lines.append(line)
-
-        cleaned_text = "\n".join(cleaned_lines)
-
-        # Remove excessive whitespace
-        cleaned_text = " ".join(cleaned_text.split())
-
-        # Fix common PDF extraction issues
-        cleaned_text = cleaned_text.replace("- ", "")  # Remove hyphenation
-
-        return cleaned_text
+        return "\n\n".join(cleaned_paragraphs)
 
     def segment_content(self, text: str) -> list[str]:
         """
