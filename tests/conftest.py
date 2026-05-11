@@ -80,24 +80,26 @@ def db_engine():
     # production). The trigger is what cleans up vec0 rows when a
     # `chunks` row is cascade-deleted via FK — without it, delete-cascade
     # tests pass on the chunks rows but leak chunk_embeddings rows.
+    #
+    # Import the DDL generators from `backend.db.database` rather than
+    # hand-rolling SQL strings here. If `_chunk_embeddings_ddl` evolves
+    # (different dim, extra columns) or the trigger definition changes,
+    # the test fixture follows automatically. The leading underscore
+    # signals "internal to the production module"; the test fixture is
+    # an explicit consumer of those internals because it's deliberately
+    # mirroring production schema setup. See CRITIQUE-r1.md #5 (Cycle 1).
     from sqlalchemy import text as _text
+
+    from backend.db.database import (
+        _CHUNK_EMBEDDINGS_DELETE_TRIGGER,
+        _chunk_embeddings_ddl,
+    )
+    from config.settings import EMBEDDING_CONFIG
+
+    expected_dim = EMBEDDING_CONFIG["openai"]["dimensions"]
     with engine.connect() as conn:
-        conn.execute(
-            _text(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings "
-                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1536])"
-            )
-        )
-        conn.execute(
-            _text(
-                "CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings "
-                "AFTER DELETE ON chunks "
-                "FOR EACH ROW "
-                "BEGIN "
-                "    DELETE FROM chunk_embeddings WHERE chunk_id = OLD.id; "
-                "END"
-            )
-        )
+        conn.execute(_text(_chunk_embeddings_ddl(expected_dim)))
+        conn.execute(_text(_CHUNK_EMBEDDINGS_DELETE_TRIGGER))
         conn.commit()
     yield engine
     engine.dispose()

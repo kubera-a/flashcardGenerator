@@ -39,8 +39,9 @@ BIB_SAMPLE = """
 
 
 def test_create_paper_from_bib_creates_one_paper_per_entry(db_session):
-    papers = paper_service.create_paper_from_bib(db_session, BIB_SAMPLE)
+    papers, warnings = paper_service.create_paper_from_bib(db_session, BIB_SAMPLE)
     assert len(papers) == 2
+    assert warnings == []
     titles = {p.title for p in papers}
     assert "Attention is all you need" in titles
     # BibTeX preserves the {BERT} brace-protected braces — `.strip("{}")`
@@ -57,14 +58,39 @@ def test_create_paper_from_bib_creates_one_paper_per_entry(db_session):
 
 
 def test_create_paper_from_bib_year_parses_to_int(db_session):
-    papers = paper_service.create_paper_from_bib(db_session, BIB_SAMPLE)
+    papers, _warnings = paper_service.create_paper_from_bib(db_session, BIB_SAMPLE)
     years = {p.year for p in papers}
     assert 2017 in years and 2019 in years
 
 
 def test_create_paper_from_bib_empty_input_returns_empty(db_session):
-    papers = paper_service.create_paper_from_bib(db_session, "")
+    papers, warnings = paper_service.create_paper_from_bib(db_session, "")
     assert papers == []
+    assert warnings == []
+
+
+def test_create_paper_from_bib_skips_entries_without_title(db_session):
+    """An untitled .bib entry is SKIPPED with a warning (no silent
+    `(untitled)` row). See CRITIQUE-r1.md #6."""
+    bib_with_untitled = """
+@misc{noTitleKey,
+  author={Anon.},
+  year={2025}
+}
+@article{has_title,
+  title={The Real One},
+  author={Author, A.},
+  year={2024}
+}
+"""
+    papers, warnings = paper_service.create_paper_from_bib(
+        db_session, bib_with_untitled
+    )
+    # Only the titled entry survives.
+    assert len(papers) == 1
+    assert papers[0].title == "The Real One"
+    # The untitled one shows up in warnings with its bib key.
+    assert any("noTitleKey" in w for w in warnings)
 
 
 # ---------- create_paper_from_metadata ----------

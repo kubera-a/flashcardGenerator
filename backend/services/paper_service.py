@@ -83,9 +83,16 @@ def _save_upload_file(file: UploadFile) -> Path:
 def _embed_and_store_chunks(db: Session, chunks: list[Chunk]) -> None:
     """Embed every chunk in one batch, store vectors, flip status.
 
-    On any exception: log, leave status='failed' on every chunk, do NOT
-    propagate (graceful degradation per RAG-DECISIONS §2.2 — the Paper
-    row survives even if the embedding API is down).
+    On any exception — whether from the embedding API OR from the
+    `chunk_embeddings` INSERT loop — roll back partial vec0 inserts,
+    mark every chunk `'failed'`, and commit only that status flip.
+    The Paper row survives so the user can retry without re-uploading.
+
+    See CRITIQUE-r1.md #3 (Cycle 1): the earlier version wrapped only
+    `EmbeddingInterface(...)` + `embed(texts)` in the try-block, leaving
+    the INSERT loop unguarded. A storage-loop failure (mid-iteration
+    INSERT raising) left chunk 1 with a vec0 row but `status='pending'`
+    in the ORM cache, never committed — a real corruption window.
 
     Caller is responsible for the transaction; we `db.commit()` after
     the status flip so partial failures don't leave the DB in an
@@ -94,33 +101,45 @@ def _embed_and_store_chunks(db: Session, chunks: list[Chunk]) -> None:
     if not chunks:
         return
 
-    texts = [c.text for c in chunks]
+    chunk_ids = [c.id for c in chunks]
+    texts_to_embed = [c.text for c in chunks]
     try:
         embed_client = EmbeddingInterface(provider="openai")
-        vectors = embed_client.embed(texts)
+        vectors = embed_client.embed(texts_to_embed)
+        # Persist vectors INSIDE the try/except so a mid-loop INSERT
+        # failure routes through the same graceful-degradation path.
+        # sqlite-vec is a virtual table — we use raw `INSERT INTO
+        # chunk_embeddings(...)` via the SQLAlchemy connection; the
+        # model isn't ORM-mapped.
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            db.execute(
+                text(
+                    "INSERT INTO chunk_embeddings(chunk_id, embedding) "
+                    "VALUES (:cid, :e)"
+                ),
+                {"cid": chunk.id, "e": _serialize_vector(vec)},
+            )
+            chunk.embedding_status = "ready"
     except Exception as exc:  # noqa: BLE001 — graceful degradation, log + mark failed
         logger.exception(
-            "Embedding failed for %d chunks; leaving them at status='failed'. err=%s",
+            "Embedding/storage failed for %d chunks; marking them 'failed'. err=%s",
             len(chunks),
             exc,
         )
-        for c in chunks:
-            c.embedding_status = "failed"
+        # Roll back any partial vec0 inserts + ORM dirty state from
+        # before the exception. `db.rollback()` expires the chunk
+        # objects, so we re-fetch them by primary key and mark them
+        # `failed` cleanly. This guarantees the final DB state is
+        # internally consistent: zero chunk_embeddings rows + every
+        # chunk at status='failed'.
+        db.rollback()
+        for cid in chunk_ids:
+            persisted = db.get(Chunk, cid)
+            if persisted is not None:
+                persisted.embedding_status = "failed"
         db.commit()
         return
 
-    # Persist vectors. sqlite-vec is a virtual table — we use raw
-    # `INSERT INTO chunk_embeddings(...)` via the SQLAlchemy connection;
-    # the model isn't ORM-mapped.
-    for chunk, vec in zip(chunks, vectors, strict=True):
-        db.execute(
-            text(
-                "INSERT INTO chunk_embeddings(chunk_id, embedding) "
-                "VALUES (:cid, :e)"
-            ),
-            {"cid": chunk.id, "e": _serialize_vector(vec)},
-        )
-        chunk.embedding_status = "ready"
     db.commit()
 
 
@@ -217,7 +236,7 @@ def create_paper_from_pdf(
 
 def create_paper_from_bib(
     db: Session, bib_text: str, user_id: int = 1
-) -> list[Paper]:
+) -> tuple[list[Paper], list[str]]:
     """Parse `.bib` text and create one metadata-only Paper per entry.
 
     `.bib` ingest creates Papers with no `file_path` and no chunks.
@@ -229,17 +248,36 @@ def create_paper_from_bib(
         user_id: Forward-compat multi-user owner.
 
     Returns:
-        List of persisted Paper rows, one per `.bib` entry. Empty if
-        the file had no parseable entries.
+        `(papers, warnings)`. `papers` is the list of successfully
+        persisted Paper rows. `warnings` is a list of human-readable
+        strings explaining per-entry skips (no title, parse failures).
+
+        Entries without a `title` field are SKIPPED (not coerced to
+        `"(untitled)"` like earlier versions did) — see CRITIQUE-r1.md
+        #6: silent fallback wrote garbage rows that polluted the library.
+        A bib-parse failure on the whole file is also reported via
+        `warnings` with an empty `papers` list rather than crashing.
     """
-    parser = bibtexparser.bparser.BibTexParser(common_strings=True)
-    # Don't raise on duplicates — Zotero exports often contain them.
-    parser.ignore_nonstandard_types = False
-    db_bib = bibtexparser.loads(bib_text, parser=parser)
+    warnings: list[str] = []
+    try:
+        parser = bibtexparser.bparser.BibTexParser(common_strings=True)
+        parser.ignore_nonstandard_types = False
+        db_bib = bibtexparser.loads(bib_text, parser=parser)
+    except Exception as exc:  # noqa: BLE001 — surface parse errors as warnings
+        warnings.append(f"BibTeX parse failed: {exc}")
+        return [], warnings
 
     papers: list[Paper] = []
     for entry in db_bib.entries:
-        title = entry.get("title", "").strip("{}") or "(untitled)"
+        # Strip outermost braces (BibTeX's "preserve case" markers); a
+        # legitimately-blank title falls through to the skip branch.
+        title = entry.get("title", "").strip("{}").strip()
+        if not title:
+            warnings.append(
+                f"Entry {entry.get('ID', '?')} has no title; skipped"
+            )
+            continue
+
         authors = entry.get("author")
         year = None
         if entry.get("year"):
@@ -266,7 +304,7 @@ def create_paper_from_bib(
     db.commit()
     for p in papers:
         db.refresh(p)
-    return papers
+    return papers, warnings
 
 
 def create_paper_from_metadata(
@@ -308,7 +346,9 @@ def list_papers(
 
     Filters apply at SQL level (not post-hoc): `search` does
     `LIKE %term%` against title, authors, and source_metadata; `source`
-    is an exact match (`'upload'` | `'bib'` | `'manual'`).
+    is an exact match against the locked enum
+    `'upload'` | `'bib'` | `'manual'` (R1 shipped; 'zotero' is reserved
+    for v1.5 but not yet a valid value). See CRITIQUE-r1.md #1.
 
     Returns:
         `{"items": [Paper, ...], "total": int, "page": int, "page_size": int}`.

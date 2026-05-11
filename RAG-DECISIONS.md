@@ -64,7 +64,7 @@ CREATE TABLE papers (
     title TEXT NOT NULL,
     authors TEXT,            -- comma-separated or JSON array
     year INTEGER,
-    source TEXT NOT NULL,    -- 'upload' | 'bib' | 'zotero' (v1.5)
+    source TEXT NOT NULL,    -- 'upload' | 'bib' | 'manual' (R1 shipped); 'zotero' reserved for v1.5
     source_metadata TEXT,    -- JSON: original filename, bib raw, zotero key
     file_path TEXT,          -- nullable for metadata-only papers
     source_session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,

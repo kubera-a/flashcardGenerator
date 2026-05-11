@@ -226,8 +226,16 @@ class Paper(Base):
     # later if needed.
     authors: Mapped[str | None] = mapped_column(Text, nullable=True)
     year: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # 'upload' | 'bib' | 'zotero' (v1.5). Not an enum at the SQL level
-    # to stay forward-compatible without an ALTER TABLE.
+    # 'upload' | 'bib' | 'manual' — shipped set as of R1.
+    # 'zotero' is reserved for v1.5 but is NOT yet a valid value (no
+    # writer code path produces it). The set is enforced at the API
+    # boundary by a Pydantic `Literal` in `PaperCreate.source` so typos
+    # can't silently land via the JSON-body route. Kept off the SQL
+    # column as a CheckConstraint so v1.5 can add 'zotero' without an
+    # ALTER TABLE / migration step.
+    # See CRITIQUE-r1.md #1 (Cycle 1): earlier docstring said
+    # 'upload' | 'bib' | 'zotero' but the JSON branch + frontend filter
+    # wrote/offered 'manual'. Reconciled to match shipped behaviour.
     source: Mapped[str] = mapped_column(String(50))
     # JSON-as-TEXT: original filename, bib raw, zotero key. Kept as
     # JSON column so SQLAlchemy auto-serialises dicts.

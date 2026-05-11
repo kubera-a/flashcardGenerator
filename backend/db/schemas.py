@@ -2,8 +2,15 @@
 
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+
+# Locked source enum for R1 (see RAG-DECISIONS.md §3 + CRITIQUE-r1.md #1).
+# 'zotero' is reserved for v1.5 — adding it here will surface as a
+# Pydantic validation success at the API boundary, but until the schema
+# is bumped you'll get a 422 for any client that submits it.
+PaperSource = Literal["upload", "bib", "manual"]
 
 
 class CardStatus(str, Enum):
@@ -323,7 +330,11 @@ class PaperCreate(BaseModel):
     title: str
     authors: str | None = None
     year: int | None = None
-    source: str = "manual"  # 'upload' | 'bib' | 'manual'
+    # Strict Literal — Pydantic rejects typos at the boundary so a
+    # rogue client can't write `source='zotero'` (reserved for v1.5)
+    # or `source='Manual'` (case typo) and silently corrupt the DB.
+    # See CRITIQUE-r1.md #1.
+    source: PaperSource = "manual"
     source_metadata: dict | None = None
     file_path: str | None = None
 
@@ -394,3 +405,21 @@ class PaperListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class PaperBibUploadResponse(BaseModel):
+    """Response for the `.bib` branch of `POST /api/v1/papers/`.
+
+    A single `.bib` upload may yield N Paper rows (a 50-entry Zotero
+    export → 50 papers). Earlier R1 code returned only `items[0]` with
+    a singular-Paper `response_model`, silently dropping the rest from
+    the response surface. See CRITIQUE-r1.md #2.
+
+    `parse_warnings` surfaces per-entry skips (entries without title,
+    malformed entries that bibtexparser couldn't structure). The
+    Library UI can render these as a toast / collapsible list.
+    """
+
+    items: list[PaperResponse]
+    total: int
+    parse_warnings: list[str] = []

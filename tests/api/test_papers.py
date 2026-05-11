@@ -153,13 +153,49 @@ def test_upload_bib_creates_metadata_only_papers(client, db_session):
         files={"file": ("library.bib", BIB_TWO_ENTRIES, "text/x-bibtex")},
     )
     assert resp.status_code == 200
-    # Both entries land as Paper rows even though only the first is in
-    # the response (single-Paper response_model).
+    # CRITIQUE-r1.md #2 (Cycle 1 fix): the response now returns ALL
+    # parsed papers via PaperBibUploadResponse — earlier R1 returned
+    # only items[0] under a singular PaperResponse model.
+    body = resp.json()
+    assert "items" in body, f"expected multi-paper shape, got: {body}"
+    assert body["total"] == 2
+    assert len(body["items"]) == 2
+    assert body.get("parse_warnings", []) == []
+
+    # DB state matches the response surface.
     bib_papers = db_session.query(Paper).filter(Paper.source == "bib").all()
     assert len(bib_papers) == 2
     for p in bib_papers:
         assert p.file_path is None
         assert p.chunks == []
+
+
+def test_upload_bib_surfaces_parse_warnings_for_untitled_entries(
+    client, db_session
+):
+    """A .bib with mixed titled + untitled entries returns titled papers
+    plus a warning list naming the skipped bib keys. See CRITIQUE-r1.md #6.
+    """
+    mixed_bib = """
+@misc{skipped,
+  author={Anon.},
+  year={2025}
+}
+@article{kept,
+  title={The Kept Paper},
+  author={Author, A.},
+  year={2024}
+}
+"""
+    resp = client.post(
+        "/api/v1/papers/",
+        files={"file": ("mixed.bib", mixed_bib, "text/x-bibtex")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 1
+    assert body["items"][0]["title"] == "The Kept Paper"
+    assert any("skipped" in w for w in body["parse_warnings"])
 
 
 # ---------- 4. Metadata-only JSON creation ----------

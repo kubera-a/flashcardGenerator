@@ -193,4 +193,128 @@ describe('LibraryPage', () => {
 
     expect(await screen.findByText(/upload failed: network down/i)).toBeInTheDocument();
   });
+
+  // CRITIQUE-r1.md #10 (Cycle 1 fix): close test gaps for source filter,
+  // delete confirm, pagination boundary, filtered no-results, and the
+  // page-reset behaviour on filter change.
+
+  it('changing the source filter triggers a list call with page=1', async () => {
+    vi.mocked(papersApi.list).mockResolvedValue(mockAxiosResponse(emptyList));
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    // Wait for initial mount call to settle so we can isolate the next.
+    await waitFor(() => expect(papersApi.list).toHaveBeenCalled());
+    vi.mocked(papersApi.list).mockClear();
+
+    const filter = screen.getByLabelText(/filter by source/i) as HTMLSelectElement;
+    await user.selectOptions(filter, 'bib');
+
+    await waitFor(() => expect(papersApi.list).toHaveBeenCalled());
+    const lastCall = vi.mocked(papersApi.list).mock.calls.at(-1)?.[0];
+    expect(lastCall).toMatchObject({ page: 1, source: 'bib' });
+  });
+
+  it('cancelling the delete confirm does NOT call papersApi.delete', async () => {
+    vi.mocked(papersApi.list).mockResolvedValue(
+      mockAxiosResponse({
+        items: samplePapers,
+        total: samplePapers.length,
+        page: 1,
+        page_size: 20,
+      }),
+    );
+    const confirmSpy = vi
+      .spyOn(window, 'confirm')
+      .mockReturnValue(false);
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    // Wait for the papers to render so the Delete buttons exist.
+    await screen.findByText('Attention Is All You Need');
+    const deleteBtns = screen.getAllByRole('button', { name: /delete/i });
+    await user.click(deleteBtns[0]);
+
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(papersApi.delete).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
+  it('shows the "no papers match your filters" empty state when a search yields zero', async () => {
+    // Initial mount: no search → "no papers yet"
+    // After search: still empty → "no papers match your filters"
+    vi.mocked(papersApi.list).mockResolvedValue(mockAxiosResponse(emptyList));
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    expect(await screen.findByText(/no papers yet/i)).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText(/search papers/i);
+    await user.type(searchInput, 'nomatch');
+
+    expect(
+      await screen.findByText(/no papers match your filters/i),
+    ).toBeInTheDocument();
+  });
+
+  it('pagination next/prev disabled at boundaries; click increments and refetches', async () => {
+    // 50 papers → 3 pages (20 + 20 + 10). Page 1: prev disabled, next enabled.
+    vi.mocked(papersApi.list).mockResolvedValue(
+      mockAxiosResponse({
+        items: samplePapers,
+        total: 50,
+        page: 1,
+        page_size: 20,
+      }),
+    );
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    await screen.findByText('Attention Is All You Need');
+
+    const prevBtn = screen.getByRole('button', { name: /previous/i });
+    const nextBtn = screen.getByRole('button', { name: /next/i });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).not.toBeDisabled();
+
+    vi.mocked(papersApi.list).mockClear();
+    await user.click(nextBtn);
+
+    await waitFor(() => expect(papersApi.list).toHaveBeenCalled());
+    const params = vi.mocked(papersApi.list).mock.calls.at(-1)?.[0];
+    expect(params).toMatchObject({ page: 2 });
+  });
+
+  it('uploadBib surfaces parse_warnings in the ErrorBanner', async () => {
+    // CRITIQUE-r1.md #6 — warnings are user-visible after successful
+    // multi-entry bib import, not silently dropped.
+    vi.mocked(papersApi.list).mockResolvedValue(mockAxiosResponse(emptyList));
+    vi.mocked(papersApi.uploadBib).mockResolvedValueOnce(
+      mockAxiosResponse({
+        items: [samplePapers[0]],
+        total: 1,
+        parse_warnings: ['Entry noTitleKey has no title; skipped'],
+      }),
+    );
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    // userEvent's .type() treats `{` as a special key syntax; use
+    // fireEvent.change to set the raw textarea value verbatim instead.
+    const textarea = screen.getByLabelText(/paste bibtex entries/i);
+    fireEvent.change(textarea, {
+      target: { value: '@misc{noTitleKey, author={Anon.}}' },
+    });
+    const addBtn = screen.getByRole('button', { name: /add bibtex/i });
+    await user.click(addBtn);
+
+    expect(
+      await screen.findByText(/Imported 1 paper; 1 entry skipped/i),
+    ).toBeInTheDocument();
+  });
 });

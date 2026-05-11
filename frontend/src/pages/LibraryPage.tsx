@@ -229,10 +229,29 @@ export default function LibraryPage() {
 
   const uploadBibMutation = useMutation({
     mutationFn: (text: string) => papersApi.uploadBib(text),
-    onSuccess: () => {
+    onSuccess: (resp) => {
       queryClient.invalidateQueries({ queryKey: ['papers'] });
-      setError(null);
       setBibText('');
+      // CRITIQUE-r1.md #2/#6 (Cycle 1 fix): the backend now returns a
+      // PaperBibUploadResponse with `items`, `total`, `parse_warnings`.
+      // Surface warnings (e.g. "Entry foo has no title; skipped") so
+      // silent drops are visible to the user. Successful uploads with
+      // zero warnings clear any prior error.
+      const data = resp.data as {
+        items?: unknown[];
+        total?: number;
+        parse_warnings?: string[];
+      };
+      const warnings = data.parse_warnings ?? [];
+      if (warnings.length > 0) {
+        setError(
+          `Imported ${data.total ?? 0} paper${data.total === 1 ? '' : 's'}; ` +
+            `${warnings.length} entr${warnings.length === 1 ? 'y' : 'ies'} skipped: ` +
+            warnings.join('; '),
+        );
+      } else {
+        setError(null);
+      }
     },
     onError: (err: Error) => {
       setError(`Bib upload failed: ${err.message}`);

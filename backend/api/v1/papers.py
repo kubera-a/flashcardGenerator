@@ -38,6 +38,7 @@ from backend.db.database import get_db
 from backend.db.models import Chunk, Paper
 from backend.db.schemas import (
     ChunkResponse,
+    PaperBibUploadResponse,
     PaperCreate,
     PaperListResponse,
     PaperResponse,
@@ -54,21 +55,36 @@ async def _handle_file_upload(db: Session, file: Any) -> dict[str, Any]:
 
     Used by both `POST /` (multipart branch) and `POST /upload` (alias).
     Sniffs filename suffix and content-type to decide PDF vs `.bib`.
-    Raises HTTPException(400) if a .bib upload has no parseable entries.
+
+    Returns either a single-paper dict (PDF branch) or a multi-paper
+    `PaperBibUploadResponse`-shaped dict (`.bib` branch). The route's
+    `response_model=Union[PaperResponse, PaperBibUploadResponse]`
+    surfaces the union to clients. See CRITIQUE-r1.md #2.
+
+    Raises HTTPException(400) if a .bib upload has no parseable entries
+    AND no parse warnings (a true zero-content file). If parse warnings
+    exist but no papers landed, returns a `PaperBibUploadResponse` with
+    empty `items` and the warnings populated so the client can show
+    them.
     """
     filename = (file.filename or "").lower()
     ct = (file.content_type or "").lower()
     if filename.endswith(".bib") or "bibtex" in ct:
         bib_text = (await file.read()).decode("utf-8", errors="replace")
-        papers = paper_service.create_paper_from_bib(db, bib_text)
-        if not papers:
+        papers, parse_warnings = paper_service.create_paper_from_bib(
+            db, bib_text
+        )
+        if not papers and not parse_warnings:
+            # Truly empty / no entries at all — preserve the 400 contract
+            # from the original implementation.
             raise HTTPException(
                 status_code=400, detail="No parseable entries in .bib file"
             )
-        # Multi-entry .bib returns the first paper as the canonical
-        # response (matches the single-Paper response_model). Clients
-        # can refresh the list to see them all.
-        return _paper_to_response(db, papers[0])
+        return {
+            "items": [_paper_to_response(db, p) for p in papers],
+            "total": len(papers),
+            "parse_warnings": parse_warnings,
+        }
     paper = paper_service.create_paper_from_pdf(db, file)
     return _paper_to_response(db, paper)
 
@@ -112,7 +128,10 @@ def _paper_to_response(db: Session, paper: Paper) -> dict[str, Any]:
 # ---------- POST / ----------
 
 
-@router.post("/", response_model=PaperResponse)
+@router.post(
+    "/",
+    response_model=PaperResponse | PaperBibUploadResponse,
+)
 async def create_paper(
     request: Request,
     db: Session = Depends(get_db),
@@ -123,9 +142,16 @@ async def create_paper(
 
       - `Content-Type: multipart/form-data` → consume `file` field.
         If filename ends `.bib` (or content type is `text/x-bibtex`),
-        treat as a `.bib` and parse via `bibtexparser`.
-        Otherwise treat as a PDF and run through the full ingest path.
-      - JSON body → `PaperCreate` schema; no file, no chunks.
+        treat as a `.bib` and parse via `bibtexparser`. Response shape
+        is `PaperBibUploadResponse` (list of papers + parse warnings).
+        Otherwise treat as a PDF and run through the full ingest path
+        — response shape is `PaperResponse` (singular).
+      - JSON body → `PaperCreate` schema; no file, no chunks. Response
+        shape is `PaperResponse` (singular).
+
+    The polymorphic response was introduced in CRITIQUE-r1.md #2 fix
+    (Cycle 1) — earlier R1 silently dropped all-but-first paper from
+    `.bib` multi-entry uploads.
     """
     content_type = request.headers.get("content-type", "")
 
@@ -168,12 +194,19 @@ async def create_paper(
 # delegates to the service layer the same way the unified route does.
 
 
-@router.post("/upload", response_model=PaperResponse)
+@router.post(
+    "/upload",
+    response_model=PaperResponse | PaperBibUploadResponse,
+)
 async def upload_paper(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    """Multipart-only upload alias for POST /."""
+    """Multipart-only upload alias for POST /.
+
+    Same polymorphic response shape as POST / (PDF → PaperResponse,
+    `.bib` → PaperBibUploadResponse). See CRITIQUE-r1.md #2.
+    """
     return await _handle_file_upload(db, file)
 
 
