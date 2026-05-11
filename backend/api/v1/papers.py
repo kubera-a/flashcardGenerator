@@ -49,6 +49,30 @@ from backend.services import paper_service
 router = APIRouter()
 
 
+async def _handle_file_upload(db: Session, file: Any) -> dict[str, Any]:
+    """Dispatch an uploaded file to the right service function.
+
+    Used by both `POST /` (multipart branch) and `POST /upload` (alias).
+    Sniffs filename suffix and content-type to decide PDF vs `.bib`.
+    Raises HTTPException(400) if a .bib upload has no parseable entries.
+    """
+    filename = (file.filename or "").lower()
+    ct = (file.content_type or "").lower()
+    if filename.endswith(".bib") or "bibtex" in ct:
+        bib_text = (await file.read()).decode("utf-8", errors="replace")
+        papers = paper_service.create_paper_from_bib(db, bib_text)
+        if not papers:
+            raise HTTPException(
+                status_code=400, detail="No parseable entries in .bib file"
+            )
+        # Multi-entry .bib returns the first paper as the canonical
+        # response (matches the single-Paper response_model). Clients
+        # can refresh the list to see them all.
+        return _paper_to_response(db, papers[0])
+    paper = paper_service.create_paper_from_pdf(db, file)
+    return _paper_to_response(db, paper)
+
+
 def _paper_to_response(db: Session, paper: Paper) -> dict[str, Any]:
     """Build the response dict for a Paper, including derived fields.
 
@@ -116,23 +140,7 @@ async def create_paper(
             raise HTTPException(
                 status_code=400, detail="multipart/form-data must include `file`"
             )
-        # Treat as `.bib` if filename or content type matches.
-        filename = (file.filename or "").lower()
-        ct = (file.content_type or "").lower()
-        if filename.endswith(".bib") or "bibtex" in ct:
-            bib_text = (await file.read()).decode("utf-8", errors="replace")
-            papers = paper_service.create_paper_from_bib(db, bib_text)
-            if not papers:
-                raise HTTPException(
-                    status_code=400, detail="No parseable entries in .bib file"
-                )
-            # Multi-entry `.bib` returns the first paper as the canonical
-            # response (matches the single-Paper response_model). Clients
-            # can refresh the list to see them all.
-            return _paper_to_response(db, papers[0])
-
-        paper = paper_service.create_paper_from_pdf(db, file)
-        return _paper_to_response(db, paper)
+        return await _handle_file_upload(db, file)
 
     # JSON metadata branch
     try:
@@ -166,18 +174,7 @@ async def upload_paper(
     db: Session = Depends(get_db),
 ):
     """Multipart-only upload alias for POST /."""
-    filename = (file.filename or "").lower()
-    ct = (file.content_type or "").lower()
-    if filename.endswith(".bib") or "bibtex" in ct:
-        bib_text = (await file.read()).decode("utf-8", errors="replace")
-        papers = paper_service.create_paper_from_bib(db, bib_text)
-        if not papers:
-            raise HTTPException(
-                status_code=400, detail="No parseable entries in .bib file"
-            )
-        return _paper_to_response(db, papers[0])
-    paper = paper_service.create_paper_from_pdf(db, file)
-    return _paper_to_response(db, paper)
+    return await _handle_file_upload(db, file)
 
 
 # ---------- GET / ----------
