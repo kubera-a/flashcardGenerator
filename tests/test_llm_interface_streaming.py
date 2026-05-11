@@ -98,11 +98,23 @@ class _FakeOpenAIChunk:
 
 
 class _FakeOpenAIStream:
-    """Stand-in for `AsyncStream[ChatCompletionChunk]`."""
+    """Stand-in for `AsyncStream[ChatCompletionChunk]`.
+
+    The real `openai.AsyncStream` is BOTH async-iterable AND an
+    async-context-manager. Production code now enters the context
+    (`async with stream:`) so the fake needs both interfaces. See
+    CRITIQUE-r0.md #C3.
+    """
 
     def __init__(self, contents: list[str | None], mid_stream_exc: Exception | None = None):
         self._contents = contents
         self._mid_stream_exc = mid_stream_exc
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, exc_tb):
+        return None
 
     def __aiter__(self):
         async def gen():
@@ -356,21 +368,48 @@ async def test_anthropic_pre_first_token_error_propagates_without_retry(monkeypa
     assert fake_client.messages.stream.call_count == 1
 
 
-async def test_two_concurrent_streams_dont_share_state(monkeypatch):
-    """Two interleaved stream_generate_completion calls don't see each other's tokens.
+class _InterleavedAnthropicStream(_CancellableAnthropicStream):
+    """Yields chunks with `await asyncio.sleep(0)` between them.
 
-    Smoke-tests that the `cached_property`-backed `_async_anthropic` doesn't
-    accidentally serialise concurrent streams through the same underlying
-    state. Both streams share the SAME `AsyncAnthropic` client instance —
-    the SDK is expected to make concurrent calls independent.
+    The sleep-zero forces an event-loop scheduling point per token, so
+    two concurrent consumers of two different `_InterleavedAnthropicStream`
+    instances genuinely interleave under `asyncio.gather`. Without this,
+    fake streams yield synchronously and the cooperative scheduler
+    runs each task to completion before switching. See CRITIQUE-r0.md #C4.
+    """
+
+    @property
+    def text_stream(self):
+        import asyncio as _asyncio
+
+        async def gen():
+            for c in self._chunks:
+                await _asyncio.sleep(0)  # forced scheduling point
+                yield c
+
+        return gen()
+
+
+async def test_two_concurrent_streams_actually_interleave_correctly(monkeypatch):
+    """Two concurrent streams interleave correctly without state crossover.
+
+    Cycle 1 had a similar test using sync-yielding fake streams; under
+    asyncio's cooperative scheduler those ran to completion sequentially
+    and didn't actually probe interleaving. This variant uses
+    `_InterleavedAnthropicStream` which yields control between tokens.
+
+    Two assertions:
+    1. Each consumer collected only its own stream's chunks (no crossover).
+    2. The arrival timeline shows at least one A->B->A flip, proving
+       the tasks truly interleaved.
+
+    See CRITIQUE-r0.md #C4 (Cycle 2 — corrects Cycle 1 #4's half-test).
     """
     import asyncio
 
-    # Each call returns a separate fake stream, so we can verify
-    # the per-call streams don't bleed.
     streams = [
-        _CancellableAnthropicStream(["a1", "a2", "a3"]),
-        _CancellableAnthropicStream(["b1", "b2", "b3"]),
+        _InterleavedAnthropicStream(["a1", "a2", "a3", "a4"]),
+        _InterleavedAnthropicStream(["b1", "b2", "b3", "b4"]),
     ]
     call_count = {"n": 0}
 
@@ -386,17 +425,85 @@ async def test_two_concurrent_streams_dont_share_state(monkeypatch):
     )
 
     llm = LLMInterface(provider="anthropic")
+    # Single shared arrivals list — records (stream_tag, chunk) in
+    # wall-clock arrival order so we can detect interleaving.
+    arrivals: list[tuple[str, str]] = []
 
-    async def _consume(prompt: str) -> list[str]:
-        return [c async for c in llm.stream_generate_completion(prompt)]
+    async def _consume(tag: str, prompt: str) -> list[str]:
+        out: list[str] = []
+        async for c in llm.stream_generate_completion(prompt):
+            arrivals.append((tag, c))
+            out.append(c)
+        return out
 
-    results = await asyncio.gather(_consume("prompt-a"), _consume("prompt-b"))
-    # Each result list contains only its own stream's chunks.
-    assert results[0] == ["a1", "a2", "a3"]
-    assert results[1] == ["b1", "b2", "b3"]
-    # Each context was entered and exited exactly once.
+    results = await asyncio.gather(
+        _consume("A", "prompt-a"), _consume("B", "prompt-b")
+    )
+
+    # (1) Per-stream isolation — no crossover.
+    assert results[0] == ["a1", "a2", "a3", "a4"]
+    assert results[1] == ["b1", "b2", "b3", "b4"]
+
+    # (2) Each context entered and exited exactly once.
     assert all(s.aenter_called for s in streams)
     assert all(len(s.aexit_calls) == 1 for s in streams)
+
+    # (3) The arrival timeline shows the two tasks genuinely interleaved.
+    flips = sum(
+        1 for i in range(1, len(arrivals)) if arrivals[i][0] != arrivals[i - 1][0]
+    )
+    assert flips >= 1, (
+        f"Tasks did not interleave (flips={flips}, arrivals={arrivals!r}). "
+        "Either the event loop ran them sequentially or the test rig is broken."
+    )
+
+
+class _CancellableOpenAIStream(_FakeOpenAIStream):
+    """Like _FakeOpenAIStream but a true async-context-manager — records
+    __aexit__ invocations so cancellation cleanup is observable.
+
+    Mirrors `_CancellableAnthropicStream`. Used by the OpenAI-side
+    cancellation test (CRITIQUE-r0.md #C3).
+    """
+
+    def __init__(self, contents: list[str | None]):
+        super().__init__(contents)
+        self.aexit_calls: list[type | None] = []
+        self.aenter_called = False
+
+    async def __aenter__(self):
+        self.aenter_called = True
+        return self
+
+    async def __aexit__(self, exc_type, exc, exc_tb):
+        self.aexit_calls.append(exc_type)
+        return None
+
+
+async def test_openai_stream_cancellation_closes_context(monkeypatch):
+    """Consumer aclose() during streaming triggers __aexit__ on the AsyncStream.
+
+    Symmetric with `test_anthropic_stream_cancellation_closes_context`.
+    Before CRITIQUE-r0.md #C3, the OpenAI branch iterated the stream
+    without entering its async-context — cleanup happened via finaliser,
+    not deterministically. The fix wraps the iteration in `async with`.
+    """
+    fake_stream = _CancellableOpenAIStream(["a", "b", "c", "d", "e"])
+    fake_client = MagicMock()
+    fake_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+    monkeypatch.setattr(
+        "modules.llm_interface.openai.AsyncOpenAI", lambda **_kwargs: fake_client
+    )
+
+    llm = LLMInterface(provider="openai")
+    gen = llm.stream_generate_completion("hi")
+    first = await gen.__anext__()
+    assert first == "a"
+    assert fake_stream.aenter_called is True
+    # Consumer cancels mid-stream.
+    await gen.aclose()
+    # __aexit__ must have fired exactly once.
+    assert len(fake_stream.aexit_calls) == 1
 
 
 def test_async_anthropic_lives_at_clean_attribute_name():

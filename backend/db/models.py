@@ -19,10 +19,26 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 def _utc_now() -> datetime:
-    """Timezone-aware UTC `now()` — replaces `datetime.utcnow` (deprecated in
-    Python 3.12). Used as the `default=` / `onupdate=` callable on every
-    new R0 timestamp column. See CRITIQUE-r0.md finding #7."""
-    return datetime.now(UTC)
+    """Naive datetime in UTC — replaces `datetime.utcnow` (deprecated in Py 3.12).
+
+    SQLite's native ``DATETIME`` column doesn't preserve timezone info —
+    SQLAlchemy's SQLite dialect strips offsets at INSERT time and returns
+    naive datetimes on SELECT, even when the column is declared
+    ``DateTime(timezone=True)``. Returning a TZ-aware value here would
+    create an asymmetric write/read contract (write aware, read naive)
+    that throws ``TypeError`` the first time application code compared
+    a stored timestamp against another aware datetime.
+
+    To keep the round-trip honest, we produce a *naive* value in UTC.
+    By convention, all timestamps in this codebase are UTC; readers must
+    treat ``tzinfo=None`` as "implicit UTC", not "local time". The
+    deprecation of ``datetime.utcnow`` is sidestepped by going through
+    ``datetime.now(UTC).replace(tzinfo=None)``.
+
+    See CRITIQUE-r0.md finding #C1 (Cycle 2 — corrects the half-fix from
+    Cycle 1's #7).
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -222,15 +238,12 @@ class Paper(Base):
     source_session_id: Mapped[int | None] = mapped_column(
         ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
-    # Timezone-aware UTC. `_utc_now` replaces `datetime.utcnow` (deprecated
-    # in Py 3.12) — see CRITIQUE-r0.md finding #7. Storage is
-    # `DateTime(timezone=True)` so the TZ-info survives round-trip in
-    # backends that preserve it (SQLite stores as ISO-8601 string).
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=_utc_now
-    )
+    # Naive UTC. `_utc_now` returns `datetime.now(UTC).replace(tzinfo=None)`
+    # to keep the SQLite write/read contract symmetric (the dialect
+    # strips TZ at INSERT — see _utc_now docstring + CRITIQUE-r0.md #C1).
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now
+        DateTime, default=_utc_now, onupdate=_utc_now
     )
 
     # Relationships
@@ -281,9 +294,8 @@ class Chunk(Base):
     embedding_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending"
     )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=_utc_now
-    )
+    # Naive UTC — see Paper.created_at + CRITIQUE-r0.md #C1.
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
 
     __table_args__ = (
         CheckConstraint(

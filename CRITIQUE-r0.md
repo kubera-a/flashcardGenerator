@@ -1,582 +1,486 @@
-# Critique: R0 — RAG pre-work substrate (Cycle 1)
+# Critique: R0 — RAG pre-work substrate (Cycle 2)
 
-Multi-lens review of `feature/rag-papers-research..feature/rag-r0-pre-work`. Four reviewer lenses run by Opus 4.7 in synthesis: (a) concurrency + streaming, (b) schema correctness, (c) test quality, (d) library/API choices.
+Second-pass multi-lens review after Cycle 1 fixes (commit `65231d7`). Focus per the task brief: issues the first pass missed + issues *introduced* by the fixes. Four lenses run by Opus 4.7 in synthesis.
 
-Severity legend:
-- **critical** — wrong-by-construction behaviour shipping to production.
-- **high** — latent bug, silent data integrity, or contract violation; not blocking R1 but must be fixed before any feature depends on it.
-- **medium** — code smell or test gap with real failure-mode (will bite later).
-- **low** — nit / forward-compatibility concern.
+Severity legend matches Cycle 1: **critical** | **high** | **medium** | **low**.
+
+Result: **2 critical + 1 high + 2 medium + 1 low findings**, of which **2 are direct side-effects of Cycle 1 fixes**.
 
 ---
 
 ## Findings
 
-### 1. FK ON-DELETE clauses are decorative — SQLite ignores them (no `PRAGMA foreign_keys=ON`)
+### C1. `DateTime(timezone=True)` on SQLite silently strips timezone — Cycle 1's #7 fix is a worse-of-both-worlds half-fix [INTRODUCED BY CYCLE 1]
 
-**Category:** Schema correctness / Robustness
+**Category:** Schema correctness / Library API
 **Severity:** critical
-**Reviewer:** Schema + Test Quality (caught by behavioural probe, not by the test suite)
+**Reviewer:** Schema + Idiom (introduced-by-fix lens)
+**Source:** Cycle 1 fix for finding #7 (datetime.utcnow migration)
 
 **What the code does:**
-`backend/db/models.py:215` declares `ForeignKey("sessions.id", ondelete="SET NULL")` on `Paper.source_session_id`, and `backend/db/models.py:252` declares `ForeignKey("papers.id", ondelete="CASCADE")` on `Chunk.paper_id`. These clauses are emitted in DDL. However, SQLite ships with `PRAGMA foreign_keys = OFF` by default, and nowhere in `backend/db/database.py` or in `tests/conftest.py` is `PRAGMA foreign_keys = ON` issued. Verified at the shell:
+`backend/db/models.py:7-14` imports `UTC` and defines `_utc_now()` returning a TZ-aware datetime. `Paper.created_at` (line 224), `Paper.updated_at` (line 227), `Chunk.created_at` (line 285) all use `DateTime(timezone=True)` with `default=_utc_now`. The intent is "timezone-aware UTC, end-to-end."
+
+The reality on SQLite (verified at the REPL):
 
 ```text
-foreign_keys PRAGMA: 0
-chunks before delete: 2
-chunks after raw SQL delete of paper: 2   ← should be 0
+input:  2026-05-11 20:12:40.853973+00:00     (tzinfo=UTC)
+SQLAlchemy emits INSERT with parameter:
+        '2026-05-11 20:12:40.853973'         (no +00:00 — TZ stripped)
+read back:
+        datetime.datetime(2026, 5, 11, 20, 12, 40, 853973)
+        tzinfo: None                         (naive!)
 ```
 
-The R0 test `tests/test_rag_schema.py::test_chunk_paper_id_cascades_on_delete` (line 97) only inspects `Chunk.__table__.c.paper_id.foreign_keys[0].ondelete` — it confirms the metadata flag, *not* the runtime behaviour. So the failing case is invisible.
+SQLAlchemy's SQLite dialect does NOT serialize TZ offsets even when the column is `DateTime(timezone=True)` — SQLite's native `DATETIME` type has no TZ encoding, so the dialect strips it. The Postgres/MySQL dialects honour the flag; SQLite's doesn't.
 
-**Production cost:**
-- Delete a `Paper` via R1's `DELETE /api/v1/papers/{id}` (or any ORM `db.delete(paper); db.commit()`) and chunks orphan in the database; `chunk_embeddings` rows orphan in the vec0 virtual table — there's no DB-level guarantee they get cleaned up. The ORM cascade (`relationship(..., cascade="all, delete-orphan")` on `Paper.chunks`) will work for ORM-mediated deletes — but it does not propagate to the `chunk_embeddings` virtual table, and any raw-SQL or DB-tooling delete skips it entirely.
-- Delete a `Session` and `Paper.source_session_id` ends up pointing to a non-existent row instead of NULL.
+**Why it matters:**
 
-**Fix:**
-Add a SQLAlchemy connect-listener that issues `PRAGMA foreign_keys = ON` per connection, alongside the existing `_load_sqlite_vec_extension` listener. Then promote the R0 schema test from "inspect metadata" to "delete a paper, assert chunks gone". Skeleton:
+The Cycle 1 fix is now actively worse than the pre-fix code:
+- **Write side** thinks it's TZ-safe: `paper.created_at = datetime.now(UTC)` returns a TZ-aware value.
+- **Read side** is naive: round-trip via `session.refresh(paper)` returns `tzinfo=None`.
+- Any code that compares `paper.created_at` to another aware datetime (e.g. a timezone-aware "now" in a request handler) raises `TypeError: can't subtract offset-naive and offset-aware datetimes`.
+
+Before Cycle 1 the code was honest: `datetime.utcnow()` → naive, stored naive, read back naive. Deprecated but consistent. Cycle 1 promoted writes to aware while leaving reads naive — failure mode is now "TypeError mid-request, only on the read path." A round-trip is asymmetric.
+
+**The fix (two options):**
+
+**Option A (preferred for R0):** keep the `_utc_now` helper but produce a *naive UTC* value, matching what SQLite will store and read back. Documents the assumption.
 
 ```python
-def _enable_sqlite_fks(dbapi_conn, _record):
-    cur = dbapi_conn.cursor()
-    cur.execute("PRAGMA foreign_keys = ON")
-    cur.close()
+def _utc_now() -> datetime:
+    """Naive datetime in UTC.
 
-event.listen(engine, "connect", _enable_sqlite_fks)
+    SQLite's DATETIME column doesn't preserve TZ info — SQLAlchemy's
+    dialect strips offsets at INSERT time and returns naive datetimes
+    on SELECT. To keep the read/write contract symmetric, we strip
+    here so the in-memory value matches what comes back. By convention,
+    all timestamps in this codebase are UTC; readers must treat them
+    as UTC even though tzinfo is None.
+
+    Avoids the Py 3.12 `datetime.utcnow()` deprecation.
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
 ```
 
-In the test:
+And drop `timezone=True` on the columns (it's now a lie):
 
 ```python
-def test_chunk_cascade_actually_fires(tmp_path):
-    engine = _make_file_engine_with_fks_and_vec(tmp_path / "x.db")
+created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+updated_at: Mapped[datetime] = mapped_column(
+    DateTime, default=_utc_now, onupdate=_utc_now
+)
+```
+
+**Option B (later, possibly v1.5):** custom `TypeDecorator` that stores ISO-8601 with offset as TEXT and parses on the read path. More complex; postpone.
+
+Add a regression test:
+
+```python
+def test_paper_created_at_roundtrips_consistently(tmp_path):
+    """Write-then-read of created_at returns a comparable datetime — no aware/naive split."""
+    engine = _make_file_engine_with_vec(tmp_path / "tz.db")
     _run_init_db_on(engine)
-    SessionLocal = sessionmaker(bind=engine)
-    db = SessionLocal()
-    paper = Paper(title="t", source="upload")
-    db.add(paper); db.commit(); db.refresh(paper)
-    db.add(Chunk(paper_id=paper.id, chunk_index=0, text="x",
-                 embedding_model_version="m", embedding_status="pending"))
-    db.commit()
-    db.execute(text("DELETE FROM papers WHERE id = :id"), {"id": paper.id})
-    db.commit()
-    assert db.query(Chunk).count() == 0
+    SL = sessionmaker(bind=engine)
+    db = SL()
+    p = Paper(title="x", source="upload")
+    db.add(p); db.commit(); db.refresh(p)
+    assert p.created_at.tzinfo is None  # acknowledge SQLite reality
+    # And it's safely comparable to another _utc_now() — i.e. both naive.
+    assert (datetime.now(UTC).replace(tzinfo=None) - p.created_at).total_seconds() < 5
 ```
 
-This is the single highest-value fix in the cycle.
+This is the highest-priority Cycle 2 fix.
 
 ---
 
-### 2. `init_db()` is *not* idempotent when `chunk_embeddings` exists at a different dimension
+### C2. `chunk_embeddings` rows leak when `Chunk` rows are cascade-deleted — `vec0` virtual tables don't honour FK CASCADE [INTRODUCED BY CYCLE 1]
 
-**Category:** Robustness / Schema correctness
-**Severity:** high
-**Reviewer:** Schema + Implementer flagged this as fragile bit #4
+**Category:** Schema correctness
+**Severity:** critical
+**Reviewer:** Schema (introduced-by-fix lens)
+**Source:** Cycle 1 fix for finding #1 (FK enforcement) made cascade actually fire — exposing the gap to vec0
 
 **What the code does:**
-`backend/db/database.py:140-142` runs `CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1536])`. If a previous (partial) R0 deployment created the table at a different dimension (e.g. 1024 for a Voyage swap or an aborted dim-change), `IF NOT EXISTS` silently leaves the wrong-dim DDL in place. Verified:
+Cycle 1 fixed `PRAGMA foreign_keys = ON` so `chunks.paper_id` ON DELETE CASCADE actually fires. `Paper.chunks` ORM relationship also has `cascade="all, delete-orphan"`. So ORM and DB cascades both work. But verified at the REPL:
 
 ```text
-DDL after IF-NOT-EXISTS pass: CREATE VIRTUAL TABLE chunk_embeddings
-  USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1024])
+chunks count after paper delete: 0     ← correct
+chunk_embeddings count after paper delete: 1     ← LEAK
 ```
 
-Subsequent inserts at 1536 fail at runtime with `Dimension mismatch for inserted vector ... Expected 1024 dimensions but received 1536`. That's a Day-1 R1 ingestion failure with a non-obvious root cause.
+The `chunk_embeddings` table is a `sqlite-vec` virtual table (`vec0` module). Virtual tables do **not** participate in SQLite's FK system — there are no foreign keys *into* virtual tables, only the row-id-based `chunk_id` correspondence we maintain by convention. So when `chunks` rows are deleted by FK cascade (or by anything else), the matching `chunk_embeddings` rows remain.
 
-**Production cost:**
-- A v1.5 Voyage migration must drop-and-recreate the table; if migration code only re-runs `init_db()`, it'll silently do nothing.
-- A test fixture or aborted prior run could leave the production `flashcards.db` with a stale dim, and the user gets a 500 on the first paper ingest.
+R0 doesn't ship a delete path (R1 territory), but R1's `DELETE /api/v1/papers/{id}` endpoint will rely on this cascade. Without a fix, every paper delete leaks 1536-float embeddings into the vec0 table — and those leaked rows will still match KNN queries from other papers, returning ghost results.
 
-**Fix:**
-Either (preferred) read the existing DDL from `sqlite_master`, parse the embedded dim, and raise loudly if it doesn't match the configured `EMBEDDING_CONFIG["openai"]["dimensions"]`; OR maintain the dim as a separate `schema_meta` row and have `init_db()` reconcile. Minimum:
+**Why it matters:**
+
+- **Data integrity:** Stale embedding rows show up in `SELECT chunk_id FROM chunk_embeddings WHERE embedding MATCH ? ORDER BY distance` queries with chunk_ids that no longer exist in `chunks`. Joining back to the ORM table returns no row → R2 retrieval code either crashes or filters them out, but bandwidth is wasted and recall is wrong.
+- **Storage growth:** every "paper deleted, re-uploaded" cycle leaks a paper's worth of embeddings forever.
+- **Silent bug:** no test catches it because R0's tests only assert cascade on `chunks`, never on `chunk_embeddings`.
+
+**The fix:**
+
+Two parts:
+
+(1) Add a SQLite trigger so DB-level cascade extends through `chunk_embeddings`. Idempotent, fits the existing `init_db()` pattern:
 
 ```python
-def _ensure_chunk_embeddings_dim(conn, expected_dim: int) -> None:
+_CHUNK_EMBEDDINGS_DELETE_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings
+AFTER DELETE ON chunks
+FOR EACH ROW
+BEGIN
+    DELETE FROM chunk_embeddings WHERE chunk_id = OLD.id;
+END
+"""
+
+def init_db() -> None:
+    ...
+    with engine.connect() as conn:
+        conn.execute(text("PRAGMA journal_mode=WAL"))
+        _verify_chunk_embeddings_dim(conn, expected_dim)
+        conn.execute(text(_chunk_embeddings_ddl(expected_dim)))
+        conn.execute(text(_CHUNK_EMBEDDINGS_DELETE_TRIGGER))
+        conn.commit()
+```
+
+The trigger fires per `chunks` row deleted, including the cascade-delete case. Verified at the REPL: `AFTER DELETE` triggers run for every row removed in a cascade.
+
+(2) Add a behavioural test:
+
+```python
+def test_chunk_embeddings_cleaned_up_on_paper_delete(tmp_path):
+    """Deleting a paper cascades to chunks (FK) and chunk_embeddings (trigger)."""
+    import struct
+    engine = _make_file_engine_with_vec(tmp_path / "cleanup.db")
+    _run_init_db_on(engine)
+    SL = sessionmaker(bind=engine)
+    db = SL()
+    paper = Paper(title="x", source="upload")
+    db.add(paper); db.commit(); db.refresh(paper)
+    chunk = Chunk(paper_id=paper.id, chunk_index=0, text="x",
+                  embedding_model_version="m", embedding_status="pending")
+    db.add(chunk); db.commit(); db.refresh(chunk)
+
+    with engine.connect() as conn:
+        vec = [0.0] * 1536
+        conn.execute(text(
+            "INSERT INTO chunk_embeddings(chunk_id, embedding) VALUES (:c, :e)"
+        ), {"c": chunk.id, "e": struct.pack(f"{len(vec)}f", *vec)})
+        conn.commit()
+
+    db.execute(text("DELETE FROM papers WHERE id = :id"), {"id": paper.id})
+    db.commit()
+
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM chunks")).scalar() == 0
+        assert conn.execute(text("SELECT count(*) FROM chunk_embeddings")).scalar() == 0
+```
+
+The trigger does not depend on the FK enforcement pragma — it's part of the table DDL — so it fires consistently regardless of `foreign_keys` setting. That's actually a robustness win.
+
+---
+
+### C3. OpenAI streaming path uses `AsyncStream` as iterator, not as async-context-manager — cleanup is non-deterministic
+
+**Category:** Concurrency / Robustness
+**Severity:** high
+**Reviewer:** Concurrency (Cycle 1 missed this; surfaced by re-examining the cleanup test pattern)
+**Source:** Cycle 1 added the cancellation test for Anthropic only; OpenAI side never had a cleanup test
+
+**What the code does:**
+`modules/llm_interface.py:362-370` is the OpenAI streaming branch:
+
+```python
+elif self.provider == "openai":
+    stream = await self._open_openai_stream(prompt, system_prompt, **kwargs)
+    async for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content
+```
+
+There's no `async with stream:` block — we iterate but never enter the context. Compare to the Anthropic branch (line 355-361):
+
+```python
+async with stream_ctx as stream:
+    async for text in stream.text_stream:
+        yield text
+```
+
+Inspecting the SDK:
+
+```text
+>>> [m for m in dir(openai.AsyncStream) if not m.startswith('_') or m in ('__aenter__','__aexit__',...)]
+['__aenter__', '__aexit__', '__aiter__', '__anext__', 'close']
+```
+
+`openai.AsyncStream` IS a context manager. By using it as a plain async iterator, we skip its `__aexit__` cleanup. On consumer cancellation (`gen.aclose()`), the underlying HTTP/2 stream is closed eventually via finaliser, but not deterministically — under load, the FastAPI worker might hold the connection open until GC kicks in.
+
+**Why it matters:**
+
+- R3 will wire `stream_generate_completion` to an SSE route via FastAPI's `StreamingResponse`. When the client closes the tab (mid-stream), FastAPI's `StreamingResponse` propagates a cancellation into the async generator. The Anthropic path cleans up correctly because of `async with`. The OpenAI path leaks the HTTP connection.
+- Cycle 1 added `test_anthropic_stream_cancellation_closes_context` but no equivalent for OpenAI — the asymmetry was hidden.
+
+**The fix:**
+
+Bring the OpenAI branch under an `async with`:
+
+```python
+elif self.provider == "openai":
+    stream = await self._open_openai_stream(prompt, system_prompt, **kwargs)
+    async with stream:
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                yield chunk.choices[0].delta.content
+```
+
+Add the symmetric test (the existing `_FakeOpenAIStream` needs `__aenter__`/`__aexit__` for the test path to exercise cleanup):
+
+```python
+class _CancellableOpenAIStream(_FakeOpenAIStream):
+    def __init__(self, contents):
+        super().__init__(contents)
+        self.aexit_calls = []
+        self.aenter_called = False
+    async def __aenter__(self):
+        self.aenter_called = True
+        return self
+    async def __aexit__(self, *exc):
+        self.aexit_calls.append(exc[0])
+        return None
+
+
+async def test_openai_stream_cancellation_closes_context(monkeypatch):
+    fake_stream = _CancellableOpenAIStream(["a", "b", "c", "d"])
+    fake_client = MagicMock()
+    fake_client.chat.completions.create = AsyncMock(return_value=fake_stream)
+    monkeypatch.setattr("modules.llm_interface.openai.AsyncOpenAI", lambda **_: fake_client)
+
+    llm = LLMInterface(provider="openai")
+    gen = llm.stream_generate_completion("hi")
+    first = await gen.__anext__()
+    assert first == "a"
+    assert fake_stream.aenter_called is True
+    await gen.aclose()
+    assert len(fake_stream.aexit_calls) == 1
+```
+
+Cycle 1's mental model "OpenAI's stream is iterable directly" was correct as a fact but wrong as a choice — the SDK exposes the cleaner async-context shape and we should use it.
+
+---
+
+### C4. `test_two_concurrent_streams_dont_share_state` doesn't actually exercise interleaved scheduling
+
+**Category:** Test quality
+**Severity:** medium
+**Reviewer:** Test Quality (Cycle 1 added this test; Cycle 2 re-reads it)
+**Source:** Cycle 1's own test (added for finding #4)
+
+**What the code does:**
+`tests/test_llm_interface_streaming.py::test_two_concurrent_streams_dont_share_state` (added in Cycle 1) uses `asyncio.gather` to "concurrently" consume two streams:
+
+```python
+async def _consume(prompt: str) -> list[str]:
+    return [c async for c in llm.stream_generate_completion(prompt)]
+
+results = await asyncio.gather(_consume("prompt-a"), _consume("prompt-b"))
+```
+
+The fake streams' `text_stream` generator yields *synchronously* (no `await asyncio.sleep(0)` or any other awaitable between yields). Under asyncio's cooperative scheduler, this means each `_consume` task runs to completion without yielding back to the loop — the two tasks are sequential in practice, not interleaved.
+
+The test as written verifies "two separate stream instances don't get cross-bound to the same fake client return value," which is fine. But its docstring says "interleaved" — implying real concurrency. That's a false claim.
+
+**Why it matters:**
+
+If a future refactor of `_async_anthropic` cached an instance-level state that races under truly interleaved iteration (e.g., shared async iterator state, an unprotected `self._current_stream`), this test would not catch it.
+
+**The fix:**
+
+Add `await asyncio.sleep(0)` between yields in a new variant of the fake stream specifically for the concurrent test, so the event loop has actual scheduling decisions to make:
+
+```python
+class _InterleavedFakeAnthropicStream(_CancellableAnthropicStream):
+    @property
+    def text_stream(self):
+        import asyncio
+        async def gen():
+            for c in self._chunks:
+                await asyncio.sleep(0)  # yield to scheduler
+                yield c
+        return gen()
+```
+
+And rewrite the test to use this variant so the two `_consume` tasks actually interleave. Tighten the assertion to record token arrival *order* in a single shared list and confirm chunks from the two prompts arrive interleaved (not all-from-A then all-from-B):
+
+```python
+async def test_two_concurrent_streams_actually_interleave_correctly(monkeypatch):
+    arrivals = []   # records (prompt_id, chunk) in arrival order
+    ...
+    # After gather: assert results[0] and results[1] are correct AND
+    # assert arrivals shows at least one A→B→A flip (i.e. truly interleaved).
+    flips = sum(1 for i in range(1, len(arrivals)) if arrivals[i][0] != arrivals[i-1][0])
+    assert flips >= 1, "Tasks did not interleave — the test is not exercising concurrency"
+```
+
+This is a small upgrade to a test that already exists and passes; the value is making sure the test stays honest about what it claims.
+
+---
+
+### C5. `_verify_chunk_embeddings_dim` relies on regex parsing of stored DDL — brittle
+
+**Category:** Idiom / Robustness
+**Severity:** medium
+**Reviewer:** Idiom + Robustness (Cycle 1 added this helper; Cycle 2 re-reads it)
+**Source:** Cycle 1 fix for finding #2
+
+**What the code does:**
+`backend/db/database.py:188-219` reads the existing `chunk_embeddings` table's DDL from `sqlite_master` and runs `re.search(r"float\[(\d+)\]", existing_sql)` to extract the dim. Works for the DDL string we emit:
+
+```sql
+CREATE VIRTUAL TABLE chunk_embeddings USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1536])
+```
+
+But fragile in several ways:
+- A non-canonical re-creation (`float [ 1536 ]` with spaces, `FLOAT[1536]` in caps, or vec0's future-versions emitting different canonical text) would mis-match.
+- If someone creates `chunk_embeddings` with a *different* vector type than `float[N]` — e.g. `bit[1536]` (R4 will introduce this column) — the regex returns no match and the guard raises `RuntimeError(...DDL doesn't match the expected vec0 shape...)`. That's actually fine, but the error message ("doesn't match the expected vec0 shape `float[N]`") wrongly accuses the caller of having a non-vec0 table.
+
+**Why it matters:**
+
+R4 will add a bit-quantized companion table (per `RAG-DECISIONS.md` §2.2 and the bench script). If R4 names that table `chunk_embeddings_bit` and leaves `chunk_embeddings` as float, no conflict. But if R4 *replaces* `chunk_embeddings` with `bit[1536]` or a vec0 dual-column shape, our R0 guard rejects that as "wrong shape" rather than "different shape on purpose." Maintenance friction.
+
+**The fix:**
+
+Make the guard recognise legitimate alternative column types in the DDL — and improve the error to point at the actual SQL captured for diagnosability:
+
+```python
+def _verify_chunk_embeddings_dim(conn, expected_dim: int) -> None:
     row = conn.execute(text(
         "SELECT sql FROM sqlite_master WHERE name='chunk_embeddings' AND type='table'"
     )).first()
     if row is None:
-        return  # CREATE IF NOT EXISTS will handle it
-    sql = row[0]
-    m = re.search(r"float\[(\d+)\]", sql)
-    if m and int(m.group(1)) != expected_dim:
+        return
+    existing_sql = (row[0] or "")
+    # Match float[N], bit[N], int8[N] etc — any vec0-supported column type.
+    m = re.search(r"\b(?:float|bit|int8)\[(\d+)\]", existing_sql, re.IGNORECASE)
+    if m is None:
         raise RuntimeError(
-            f"chunk_embeddings exists with dim={m.group(1)} but config requests "
-            f"dim={expected_dim}. Migration required — see RAG-DECISIONS §3."
+            "chunk_embeddings exists but its DDL doesn't expose a recognised "
+            f"vec0 vector column type (expected `float[N]`, `bit[N]`, or `int8[N]`).\n"
+            f"  DDL: {existing_sql!r}"
+        )
+    actual_dim = int(m.group(1))
+    if actual_dim != expected_dim:
+        raise RuntimeError(
+            f"chunk_embeddings exists with dim={actual_dim} but config requests "
+            f"dim={expected_dim}. Migration required: drop the virtual table, "
+            f"re-create at the new dim, and re-embed.\n"
+            f"  DDL: {existing_sql!r}\n"
+            f"  See RAG-DECISIONS §3 and CRITIQUE-r0.md finding #2."
         )
 ```
 
-Add a test that simulates the wrong-dim case and asserts the loud raise.
+Plus a test:
 
-The locked decision to defer Alembic to v1.5 makes this guard especially important — `init_db()` *is* the migration system for R0–R4.
+```python
+def test_init_db_dim_guard_accepts_bit_column_type(tmp_path):
+    """The guard recognises bit[N] in addition to float[N] (R4 forward-compat)."""
+    engine = _make_file_engine_with_vec(tmp_path / "bit.db")
+    with engine.connect() as conn:
+        conn.execute(text(
+            "CREATE VIRTUAL TABLE chunk_embeddings USING vec0("
+            "chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+        ))
+        conn.commit()
+    with engine.connect() as conn:
+        _verify_chunk_embeddings_dim(conn, expected_dim=1536)  # no raise
+```
+
+Low-stakes upgrade; the bigger value is documenting that we anticipated R4's shape.
 
 ---
 
-### 3. `_open_openai_stream` doesn't set a timeout — streams can hang indefinitely
+### C6. `cached_property` on `LLMInterface` makes the cached client survive `__init__` re-run — no test, easy to break
 
-**Category:** Robustness / Concurrency
-**Severity:** high
-**Reviewer:** Concurrency + Implementer flagged adjacent issue
-
-**What the code does:**
-`modules/llm_interface.py:399-424` defines `_open_openai_stream` calling `self._async_openai.chat.completions.create(..., stream=True)` with no `timeout=` keyword and no client-level timeout (the `AsyncOpenAI` constructor at line 242 also passes no timeout). Compare to the Anthropic streaming open (line 396) which does pass `timeout=_LLM_TIMEOUT`, and to `EmbeddingInterface.__init__` (line 94) which constructs the OpenAI client *with* `timeout=_EMBED_TIMEOUT`.
-
-The pre-stream retry boundary covers `RateLimitError`/`APIConnectionError`/`InternalServerError` but does *not* cover a stalled connection that simply never produces the first token. Without a per-call or client-level timeout, an OpenAI stream-open or first-byte stall can block the FastAPI worker forever — exactly the failure the LLM timeouts (`LLM_REQUEST_TIMEOUT_SECONDS=600`) were introduced to prevent for non-streaming calls. R3 will wire this to an SSE route and a hung stream means a hung browser tab and a leaked worker.
-
-**Production cost:**
-- A single stalled OpenAI stream pins a FastAPI worker until process restart. With Uvicorn defaults (workers=1, async event loop), this is a denial-of-service vector.
-- The `wait_exponential_jitter` retry policy adds wait time but doesn't add timeout — sleeping then retrying a hang doesn't help.
-
-**Fix:**
-Pass `timeout=_LLM_TIMEOUT` to both `_open_openai_stream` and to the `AsyncOpenAI` constructor in `_async_openai` (defence in depth — per-call beats client-level when both are present, but client-level catches future call sites that forget):
-
-```python
-@property
-def _async_openai(self) -> openai.AsyncOpenAI:
-    cached = getattr(self, "__async_openai", None)
-    if cached is None:
-        cached = openai.AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=_LLM_TIMEOUT)
-        self.__async_openai = cached
-    return cached
-
-# in _open_openai_stream:
-return await self._async_openai.chat.completions.create(
-    ...,
-    timeout=_LLM_TIMEOUT,
-    stream=True,
-)
-```
-
-Same change to `_async_anthropic` for consistency (client-level timeout in addition to per-call).
-
-The sync `_call_openai` (line 191) also has no timeout — pre-existing technical debt outside R0's scope, but worth flagging for a follow-up. R0 should at minimum not make the streaming path worse than the sync path.
-
----
-
-### 4. Streaming tests don't assert order is preserved when token boundaries arrive non-trivially
-
-**Category:** Test quality
-**Severity:** medium
-**Reviewer:** Test Quality + Concurrency
-
-**What the code does:**
-`tests/test_llm_interface_streaming.py::test_anthropic_stream_happy_path` (line 120) asserts `chunks == ["hello", " ", "world"]` against a `_FakeAnthropicStream` that emits chunks from a list. That's a useful smoke but it doesn't probe the async-generator's order under any of:
-- Concurrent awaits (cancellation mid-iteration)
-- A producer that yields out-of-order via `asyncio.sleep`
-- Backpressure (consumer slow to await `__anext__`)
-
-The implementer's flagged bit #1 calls this out: tenacity composition with streams is "subtle" and the tests "prove they don't" retry mid-stream — but they only prove it for *exactly one* mid-stream raise position (index 1, via `_FakeAnthropicStream._mid_stream_exc`).
-
-What's missing as positive evidence for the contract:
-- An async test that cancels the consumer mid-stream and asserts `__aexit__` runs (anthropic uses a context manager; cancellation should close the underlying HTTP connection).
-- A test that interleaves two concurrent `stream_generate_completion` calls and asserts neither call's tokens contaminate the other's stream (rules out shared-state bugs in `_async_anthropic`'s cached client).
-
-**Production cost:**
-- A real Anthropic mid-stream error at index 0 (before any text-delta event) behaves differently from index ≥1 — see Anthropic's SSE event-stream spec where `error` events can arrive *before* the first `content_block_delta`. The current test set never exercises that path.
-- An R3 SSE route that drops the client connection should cause the underlying stream to be cancelled and the HTTP socket released. Without a cancellation test, a future refactor of `stream_generate_completion` (e.g. wrapping in a `TaskGroup`) could regress this silently.
-
-**Fix:**
-Add three tests to `test_llm_interface_streaming.py`:
-
-```python
-async def test_anthropic_stream_cancellation_closes_context(monkeypatch):
-    """Cancelling the consumer mid-stream triggers __aexit__ on the manager."""
-    aexit_calls = []
-
-    class _CancellableStream(_FakeAnthropicStream):
-        async def __aexit__(self, *exc):
-            aexit_calls.append(exc[0])
-            return None
-
-    fake_client = MagicMock()
-    fake_client.messages.stream = MagicMock(return_value=_CancellableStream(["a", "b", "c"]))
-    monkeypatch.setattr("modules.llm_interface.AsyncAnthropic", lambda **_: fake_client)
-
-    llm = LLMInterface(provider="anthropic")
-    gen = llm.stream_generate_completion("hi")
-    first = await gen.__anext__()
-    assert first == "a"
-    await gen.aclose()  # consumer cancelled
-    # Context manager's __aexit__ should have been invoked (None or CancelledError).
-    assert len(aexit_calls) == 1
-
-
-async def test_anthropic_stream_pre_first_token_error_is_retried(monkeypatch):
-    """Error at index 0 (before first yield) is mid-stream, not pre-stream — NOT retried."""
-    fake_client = MagicMock()
-    err = _make_anthropic_rate_limit_error()
-    fake_client.messages.stream = MagicMock(
-        return_value=_FakeAnthropicStream(["x"], mid_stream_exc=err)
-    )
-    # Patch _FakeAnthropicStream to raise BEFORE the first yield rather than at index 1
-    # Verify the stream context entered exactly once.
-    # ... (test that index-0 errors propagate without retry)
-
-
-async def test_two_concurrent_streams_dont_share_state(monkeypatch):
-    """Two interleaved stream_generate_completion calls don't see each other's tokens."""
-    # ... (use asyncio.gather + two separate fake streams + assert no crossover)
-```
-
-The second test in particular surfaces whether the implementer's "pre-stream vs. mid-stream" boundary is at *stream-open* or at *first-yielded-token*. Tests imply the former; the docstring on `stream_generate_completion` says the former; this should be pinned.
-
----
-
-### 5. Double-underscore name-mangled cache (`__async_anthropic`) is unusual; use a single leading underscore
-
-**Category:** Idiom / Ergonomics
-**Severity:** medium
-**Reviewer:** Idiom + Implementer flagged this as fragile bit #2
-
-**What the code does:**
-`modules/llm_interface.py:227, 230, 240, 243` use `self.__async_anthropic` / `self.__async_openai` for the lazy-init cache. Inside the class body, `__name` triggers Python's name mangling — the actual attribute on `self` is `_LLMInterface__async_anthropic`. Verified:
-
-```text
->>> vars(f)
-{'_Foo__bar': 'baz'}
-```
-
-This works, but it has two real costs:
-1. **Subclasses can't override the cache.** A `class StreamingLLMInterface(LLMInterface): ...` subclass that wanted to inject a mock async client by setting `self.__async_anthropic` in `__init__` would set `_StreamingLLMInterface__async_anthropic` — a different attribute that `LLMInterface._async_anthropic` would never read.
-2. **Reflection is misleading.** `repr(llm.__dict__)` shows `_LLMInterface__async_anthropic`, which trips up logging / debugging.
-
-Name mangling exists for "I really don't want a subclass to accidentally collide with this attribute". The current code uses it as a "different from the public name" device, which it isn't quite. A single leading underscore (`self._async_anthropic_cache`) reads as "private to this class" without the name-mangling side effects.
-
-**Fix:**
-```python
-@property
-def _async_anthropic(self) -> AsyncAnthropic:
-    cached = getattr(self, "_async_anthropic_cache", None)
-    if cached is None:
-        cached = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
-        self._async_anthropic_cache = cached
-    return cached
-```
-
-Or use `functools.cached_property` (Python 3.8+, idiomatic, thread-safe):
-
-```python
-from functools import cached_property
-
-@cached_property
-def _async_anthropic(self) -> AsyncAnthropic:
-    return AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
-```
-
-`cached_property` is the textbook fix and removes both the manual `getattr`/`setattr` dance and the name-mangling. Tested-by side effect: every existing test that monkeypatches `modules.llm_interface.AsyncAnthropic` still works because the *constructor* binding is what they patch, not the cached instance.
-
----
-
-### 6. `EmbeddingInterface` test doesn't pin output dim to 1536
-
-**Category:** Test quality
-**Severity:** medium
-**Reviewer:** Test Quality + Implementer's bit #5 mentions related dim concern
-
-**What the code does:**
-`tests/test_embedding_interface.py::test_embed_returns_vectors_in_order` (line 70) asserts `result == [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]` — but these vectors are 3-dim, not 1536-dim, and the test happily passes because the mock returns whatever shape the test rigged. There's no assertion that the *interface contract* preserves dim. Combined with the production-code line:
-
-```python
-return [item.embedding for item in response.data]
-```
-
-— which trusts the SDK without any length check — a future SDK change that returns a different shape, or a wrong-dim Voyage swap, would not be caught by any test.
-
-The contract test `test_embedding_config_importable_with_openai_at_1536` (line 31) covers the *config* dim, but no test covers the *returned* dim being correct.
-
-**Production cost:**
-- An R1 ingestion path that writes a wrong-dim vector into the `chunk_embeddings` virtual table fails with `Dimension mismatch ... Expected 1536 but received N`. The error is at the DB layer, not the interface layer, so debugging walks the call chain backward.
-
-**Fix:**
-Add one assertion to the existing test and one new test:
-
-```python
-def test_embed_returns_vectors_in_order(monkeypatch):
-    ...
-    result = ei.embed(["hello", "world"])
-    assert result == [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
-    assert all(len(v) == 3 for v in result)  # smoke: shape preserved
-
-
-def test_embed_contract_dim_matches_config(monkeypatch):
-    """The dim in the SDK response is exactly EMBEDDING_CONFIG['openai']['dimensions']."""
-    fake_client = MagicMock()
-    fake_client.embeddings.create.return_value = MagicMock(
-        data=[MagicMock(embedding=[0.1] * 1536)]
-    )
-    monkeypatch.setattr("modules.embedding_interface.openai.OpenAI", lambda **_: fake_client)
-    ei = EmbeddingInterface(provider="openai")
-    result = ei.embed(["x"])
-    assert len(result) == 1
-    assert len(result[0]) == EMBEDDING_CONFIG["openai"]["dimensions"]
-    assert len(result[0]) == 1536  # belt + suspenders against config drift
-```
-
-Optional follow-up: add a runtime assert at the end of `EmbeddingInterface.embed` for defence in depth, gated to dev/test only via a flag (don't slow production).
-
----
-
-### 7. `datetime.utcnow` is deprecated in Python 3.12 — new `Paper`/`Chunk` models use it
-
-**Category:** Idiom / Library API choice
-**Severity:** medium
-**Reviewer:** Idiom + Library/API choices
-
-**What the code does:**
-`backend/db/models.py:217-219` (Paper), `267` (Chunk) — `default=datetime.utcnow`. The whole file uses `datetime.utcnow` (predates R0), but the new R0 models add fresh occurrences that perpetuate the pattern.
-
-Python 3.12 deprecates `datetime.utcnow()` (returns a *naive* datetime that lies about being UTC); the replacement is `datetime.now(datetime.UTC)`. R0 ships on Python 3.12 per the test output. Running tests under `pytest -W error::DeprecationWarning` would surface this.
-
-**Production cost:**
-- Naive datetimes round-trip through SQLite as strings without TZ info; once production starts caring about cross-TZ comparisons (e.g. "papers from this user uploaded in the last 24h" with a user in JST and a server in UTC), the absence of TZ data becomes a real bug.
-- A future Python 3.14 may remove `utcnow` entirely — the deprecation is on a clock.
-
-**Fix:**
-For R0 specifically, scope to the new models only:
-
-```python
-from datetime import datetime, UTC
-
-class Paper(Base):
-    ...
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC)
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
-    )
-
-class Chunk(Base):
-    ...
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=lambda: datetime.now(UTC)
-    )
-```
-
-A whole-file migration of the existing `Session/Card/CardImage/...` columns is outside R0 scope but should be tracked. Touching the new R0 models is in-scope.
-
----
-
-### 8. `bench_bit_quantization.py` gold set construction doesn't model real semantic neighbours
-
-**Category:** Library/API + Methodology
-**Severity:** medium (calibration scaffold, not a feature)
-**Reviewer:** Library/API + Implementer flagged this as bit #5
-
-**What the code does:**
-`scripts/bench_bit_quantization.py:91-95` builds queries as `base[i] + 0.05 * N(0,1)`. The "ground truth" neighbour is then defined as: float32 top-10 of the perturbed query against the base corpus. The recall@10 metric is `|bit_rescore_top10 ∩ float_top10| / 10`.
-
-The implementer correctly flagged this in the task description: this construction does not model true semantic-neighbours. For random Gaussians at d=1536, the L2 distance distribution is concentrated and a 0.05 perturbation lives well inside the noise floor — meaning the "gold" top-10 is essentially random and unrelated to the seed neighbour structure that real OpenAI embeddings have (clustered by semantic content with high cosine similarity within clusters). The reported 36.90% is calibration scaffolding only; it must not be quoted as evidence for the 98.47% Qdrant claim, and the script's docstring should say so loudly.
-
-**Production cost:**
-- A reader of the bench output may quote 36.90% as "bit-quantization is bad on our corpus" and either over- or under-flip `USE_BIT_QUANTIZATION` based on a number that doesn't map to the production decision.
-- R4's actual decision needs to use real OpenAI embeddings on real chunks. The script as written is not the calibration that ships.
-
-**Fix:**
-Add a header comment loudly stating this is scaffolding-only, and add a TODO to swap in real embeddings for the R4 calibration pass. Minimum:
-
-```python
-"""...
-.. WARNING::
-    The synthetic-Gaussian + perturbation gold set in this script does
-    NOT model true semantic-neighbour structure. The reported recall@10
-    is calibration scaffolding only and should NOT be compared against
-    the Qdrant 98.47% benchmark. R4's actual GO/NO-GO uses real
-    OpenAI embeddings on the user's chunked-paper corpus.
-
-    See RAG-DECISIONS §9 open question #2 and the survey-rag-embedding-
-    index §Axis E discussion.
-"""
-```
-
-And rename `recall_hits` -> `synthetic_recall_hits` so the variable name itself signals the qualifier.
-
----
-
-### 9. `Paper.title` is declared NOT NULL in `RAG-DECISIONS.md` §3 but the ORM doesn't enforce it
-
-**Category:** Schema correctness
+**Category:** Robustness
 **Severity:** low
-**Reviewer:** Schema
+**Reviewer:** Robustness (Cycle 1 introduced cached_property; Cycle 2 verifies)
+**Source:** Cycle 1 fix for finding #5
 
 **What the code does:**
-`RAG-DECISIONS.md` §3 declares `title TEXT NOT NULL`. The ORM at `backend/db/models.py:199` declares `title: Mapped[str] = mapped_column(Text)` — the type annotation `Mapped[str]` (not `Mapped[str | None]`) is the *SQLAlchemy 2.0 typing convention* for NOT NULL, and SQLAlchemy *does* generate `NOT NULL` from the annotation:
+After Cycle 1, `LLMInterface._async_anthropic` is a `functools.cached_property` — the cached value lives at `self.__dict__["_async_anthropic"]` and is created on first access. If someone calls `__init__` again on the same instance (e.g., `llm.__init__(provider="openai")` to switch providers), the `_async_anthropic` cache from the old provider is **not** cleared and continues to return the old client.
+
+The Cycle 1 test `test_async_anthropic_lives_at_clean_attribute_name` verifies the storage location but not the lifecycle. The lazy-init pattern with `getattr` (pre-Cycle-1) had the same issue but was less load-bearing because of the `if cached is None` check (which re-init'd if someone manually `del`'d the cache).
+
+**Why it matters:**
+
+R0 ships no code that re-runs `__init__`. R1+ probably won't either. The lifetime invariant "one LLMInterface = one provider for life" is enforced by convention. So this is a low-priority forward-compat note, not a current bug.
+
+**The fix (optional, low priority):**
+
+Either (a) document the invariant in `LLMInterface.__init__`'s docstring, or (b) override `__init__` to invalidate caches:
 
 ```python
->>> Paper.__table__.c.title.nullable
-False
-```
-
-Confirmed correct. But the test file does not actually exercise this — there's no `test_paper_title_is_not_null`. Asymmetry with the Chunk-side tests (which do test `embedding_model_version` NOT NULL).
-
-Same for `Paper.source` (annotation `Mapped[str]` → NOT NULL, no test).
-
-**Fix:**
-Add cheap NOT-NULL tests to `test_rag_schema.py`:
-
-```python
-def test_paper_title_not_null():
-    assert Paper.__table__.c.title.nullable is False
-
-def test_paper_source_not_null():
-    assert Paper.__table__.c.source.nullable is False
-```
-
-Trivial, but completes the schema-shape test matrix.
-
----
-
-### 10. `embedding_status` "enum-as-text" lacks a CHECK constraint or DB-side enforcement
-
-**Category:** Schema correctness / Robustness
-**Severity:** low
-**Reviewer:** Schema
-
-**What the code does:**
-`Chunk.embedding_status` (line 264) is `Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")`. The rationale in `RAG-DECISIONS.md` §3 says `'pending' | 'ready' | 'failed'`. There's no `CheckConstraint` at the SQL level and no Python `Enum` at the ORM level; any string up to 20 chars is accepted.
-
-The implementer's design choice is documented (forward-compat with new states without ALTER TABLE), but the contract is now policed by *prose* in `RAG-DECISIONS.md`, not by code. R1's ingestion path could write `'pendnig'` (typo) into the column and nothing would flag it.
-
-**Production cost:**
-- A cron-style backfill that queries `WHERE embedding_status = 'pending'` would silently miss typo'd rows.
-- An R2 retrieval path filtering on `embedding_status = 'ready'` would behave inconsistently with the documented contract.
-
-**Fix:**
-Choices in increasing strictness:
-
-(a) Document the values in a Python class constant and use it consistently:
-
-```python
-class EmbeddingStatus:
-    PENDING = "pending"
-    READY = "ready"
-    FAILED = "failed"
-    ALL = {PENDING, READY, FAILED}
-```
-
-(b) Add a SQLAlchemy `CheckConstraint` (works in SQLite):
-
-```python
-from sqlalchemy import CheckConstraint
-
-class Chunk(Base):
+def __init__(self, provider: str = DEFAULT_LLM_PROVIDER):
+    # Invalidate cached_property caches when re-initialising (rare).
+    self.__dict__.pop("_async_anthropic", None)
+    self.__dict__.pop("_async_openai", None)
+    self.provider = provider.lower()
     ...
-    embedding_status: Mapped[str] = mapped_column(
-        String(20),
-        default="pending",
-        server_default="pending",
-    )
-    __table_args__ = (
-        CheckConstraint(
-            "embedding_status IN ('pending', 'ready', 'failed')",
-            name="ck_chunk_embedding_status",
-        ),
-    )
 ```
 
-The check constraint is mild forward-compat friction (a v1.5 new state requires a migration) but it earns its keep by catching every typo today.
+Skip in this cycle unless a use case appears.
 
 ---
 
-### 11. Cycle 1 cross-reviewer disagreement: `EmbeddingInterface` vs `LLMInterface` split — confirmed correct
+## Cross-finding observations
 
-**Category:** Architecture / Library/API
-**Severity:** none (record-of-decision)
-**Reviewer:** All four reviewers (consensus after debate)
-
-**Initial position (Idiom reviewer):** "Could `EmbeddingInterface` be a single method on `LLMInterface`? The retry policy is the same, the SDK is shared."
-
-**Final consensus after challenge from Architecture + Schema reviewers:**
-The separation is correct and should be preserved for v1. Three reasons:
-1. **Lifecycle decoupling.** `RAG-DECISIONS.md` §4 commits to a v1.5 Voyage swap. A Voyage-backed `EmbeddingInterface` shares zero SDK with `LLMInterface` and the constructor will need its own client config. A `LLMInterface.embed()` method tying the two together would force the v1.5 split to be a much larger refactor.
-2. **Retry-policy specialisation.** `_RETRY_LLM` and `_RETRY_EMBED` both retry on `openai.RateLimitError` / `APIConnectionError` / `InternalServerError`, but the *Anthropic* types are only relevant for `_RETRY_LLM`. A unified retry set would either include Anthropic types in the embedding path (dead code, future confusion) or exclude them from the chat path (regression).
-3. **Test surface.** The two test files are clearly scoped today; merging the classes would force a larger conftest pattern with mixed mocks.
-
-The implementer's rationale in `REVIEW-R0-prework.md` §5 holds. R1 should pick up the dependency unchanged.
-
-**Forward note:** If a v2 RAG-with-streaming-citations path emerges that wants to embed-and-stream in the same async block, revisit. Not before R4 ships.
-
----
-
-### 12. `sqlite-vec==0.1.9` — confirm known issues review
-
-**Category:** Library/API
-**Severity:** low
-**Reviewer:** Library/API
-
-**What the code does:**
-`pyproject.toml` pins `sqlite-vec==0.1.9`. The lockfile (`uv.lock`) further pins the exact resolution. The library is at v0.1.x — pre-1.0, semver allows breaking changes between 0.1.x and 0.2.x.
-
-Known issues to be aware of (from sqlite-vec's CHANGELOG and Asg017's project notes):
-- `vec_version()` returns `"v0.1.9"`; `vec_bit()` exists for the bit-quantization path R4 will use.
-- `vec0` virtual tables don't support arbitrary `WHERE` clauses beyond `MATCH` (no compound query like `WHERE embedding MATCH ? AND chunk_id IN (...)`). This is a *huge* footgun for R2 if anyone writes the obvious-looking query. Currently no R0 code does this, but the constraint should be documented somewhere the future implementer will read.
-- `vec0` index doesn't expose progress on table scans — for n>50K, query latency is linear in corpus size. The bit-quantization path (R4) exists because of this.
-
-**Production cost:**
-- An R2/R3 author who tries `WHERE embedding MATCH ? AND embedding_status = 'ready' AND k = 10` gets a confusing parse error or wrong results.
-
-**Fix:**
-Add a short docstring note to the new `_CHUNK_EMBEDDINGS_DDL` in `backend/db/database.py`:
-
-```python
-# vec0 virtual tables only support MATCH + k= + ORDER BY distance.
-# WHERE clauses against ORM columns (chunk_id IN (...), embedding_status = ...)
-# must be filtered POST-MATCH via a JOIN to the chunks table. See
-# RAG-DECISIONS §2.2 and the sqlite-vec MATCH-only constraint:
-# https://alexgarcia.xyz/sqlite-vec/features/knn.html
-```
-
-No code change needed; the documentation gap is the real risk.
+- **Cycle 1's #7 fix made things worse, not better.** The double-pass protocol paid off — without the second pass, the wrong-of-both-worlds aware/naive split would have shipped. Strongest validation of the "earn your keep" claim in the task prompt.
+- **Cycle 1's #1 fix exposed a deeper truth:** FK CASCADE doesn't reach virtual tables. R1 must handle this; trigger is the cleanest local fix.
+- **Cycle 1's #5 fix (cached_property) is correct.** No regressions introduced. The forward-compat note in C6 is cosmetic.
+- **Cycle 1's #2 dim-guard works**, but the regex is brittle (C5) — minor upgrade, not a correctness fix.
+- **Cycle 1's #3 streaming-timeout fix had an asymmetric companion bug (C3)** — the OpenAI side never used the async-context shape, so it doesn't get the cancellation cleanup that the Anthropic side gets. Cycle 1 missed this; we found it now.
 
 ---
 
 ## Summary
 
-| # | Finding | Severity | Category | File(s) |
-|---|---------|----------|----------|---------|
-| 1 | FK ON-DELETE ignored — no `PRAGMA foreign_keys=ON` | critical | Schema | `backend/db/database.py`, `tests/conftest.py`, `tests/test_rag_schema.py` |
-| 2 | `init_db()` not idempotent on wrong-dim virtual table | high | Schema | `backend/db/database.py`, `tests/test_rag_schema.py` |
-| 3 | OpenAI stream has no timeout | high | Concurrency | `modules/llm_interface.py` |
-| 4 | Streaming tests don't cover cancellation / pre-first-token error | medium | Test quality | `tests/test_llm_interface_streaming.py` |
-| 5 | Name-mangled `__async_anthropic` cache — use `cached_property` | medium | Idiom | `modules/llm_interface.py` |
-| 6 | Embedding test doesn't pin output dim | medium | Test quality | `tests/test_embedding_interface.py` |
-| 7 | `datetime.utcnow` deprecated in Py 3.12 — new models inherit it | medium | Idiom | `backend/db/models.py` |
-| 8 | Bench-bit-quantization gold set is synthetic, must label as such | medium | Methodology | `scripts/bench_bit_quantization.py` |
-| 9 | NOT-NULL on `Paper.title` / `Paper.source` untested | low | Schema | `tests/test_rag_schema.py` |
-| 10 | `embedding_status` enum-as-text — no CHECK constraint | low | Schema | `backend/db/models.py` |
-| 11 | `EmbeddingInterface` vs `LLMInterface` split — *confirmed correct* | none | Architecture | (record-of-decision) |
-| 12 | `sqlite-vec` MATCH-only constraint — document for future authors | low | Library/API | `backend/db/database.py` |
+| # | Finding | Severity | Source | Introduced by | File(s) |
+|---|---------|----------|--------|---------------|---------|
+| C1 | `DateTime(timezone=True)` strips TZ on SQLite — aware/naive split | critical | Schema + Idiom | Cycle 1 #7 fix | `backend/db/models.py` |
+| C2 | `chunk_embeddings` rows leak on cascade — virtual tables don't honour FK | critical | Schema | Cycle 1 #1 fix exposed it | `backend/db/database.py`, `tests/test_rag_schema.py` |
+| C3 | OpenAI stream not used as `async with` — cleanup non-deterministic | high | Concurrency | Cycle 1 missed | `modules/llm_interface.py`, `tests/test_llm_interface_streaming.py` |
+| C4 | Concurrent-streams test doesn't truly interleave | medium | Test quality | Cycle 1 wrote it | `tests/test_llm_interface_streaming.py` |
+| C5 | Dim-guard regex brittle, error message misleading for non-float vector types | medium | Idiom + Robustness | Cycle 1 wrote it | `backend/db/database.py`, `tests/test_rag_schema.py` |
+| C6 | `cached_property` survives `__init__` re-run — no test | low | Robustness | Cycle 1 fix #5 | `modules/llm_interface.py` |
 
-## Recommended fix ordering (for `/critique-fix`)
+## Recommended fix ordering
 
-**Critical/high (must fix this cycle):**
-1. (Finding 1) Add `PRAGMA foreign_keys=ON` listener + behavioural cascade test.
-2. (Finding 2) Add dim-check guard in `init_db()` + test.
-3. (Finding 3) Add timeouts to OpenAI streaming + async client construction.
+**Critical (must fix in this cycle):**
+1. (C1) Revert `DateTime(timezone=True)` and use naive UTC for `_utc_now`.
+2. (C2) Add `AFTER DELETE ON chunks` trigger that cascades to `chunk_embeddings`.
 
-**Medium (fix this cycle if room):**
-4. (Finding 5) Refactor name-mangled cache to `cached_property`.
-5. (Finding 6) Add dim assertion to embedding tests.
-6. (Finding 7) Migrate new R0 models' `datetime.utcnow` to `datetime.now(UTC)`.
-7. (Finding 8) Add scaffolding-only warning to bench-bit-quantization docstring.
-8. (Finding 4) Add streaming cancellation + concurrent-streams tests.
-9. (Finding 10) Add `CheckConstraint` on `embedding_status`.
+**High (fix in this cycle):**
+3. (C3) Wrap OpenAI streaming branch in `async with` + add the symmetric cancellation test.
 
-**Low (fix this cycle if room, else carry to Cycle 2 or skip):**
-10. (Finding 9) Add cheap NOT-NULL metadata tests.
-11. (Finding 12) Add MATCH-only constraint doc-note.
+**Medium (fix in this cycle if room):**
+4. (C5) Loosen dim-guard regex to recognise `bit[N]`/`int8[N]` + improve error text.
+5. (C4) Patch concurrent-streams test to actually interleave.
 
-No actionable fix for Finding 11 (decision affirmed).
+**Low (skip; track as TODO):**
+6. (C6) Forward-compat note for `cached_property` re-init.
 
 ---
 
-## Reviewer methodology notes
+## Methodology notes
 
-- **Concurrency lens** verified tenacity-on-async at the REPL: tenacity natively detects coroutines and properly retries them. The retry-on-stream-open boundary lives on the *coroutine* that returns the stream, not the stream itself — correct.
-- **Schema lens** ran behavioural probes against an in-memory SQLite with `sqlite_vec` loaded to verify FK cascade *and* dim-mismatch path. Both failed as expected, surfacing findings 1 and 2.
-- **Test quality lens** read every new test file end-to-end. Findings 4, 6, 9 come from the gap between "asserts metadata" and "asserts behaviour".
-- **Library/API lens** consulted Context7-style SDK references for `openai.AsyncOpenAI` (timeout param), `anthropic.AsyncAnthropic` (timeout per-call vs client), `sqlite-vec` (MATCH-only constraint), `tenacity.wait_exponential_jitter` (jitter built-in, no extra randomness needed).
+Each finding was verified at the REPL with a focused probe before being written up:
+- C1: SQLAlchemy `DateTime(timezone=True)` round-trip on SQLite — three separate sessions confirmed write-aware/read-naive.
+- C2: file-backed SQLite with FK enabled — cascade fires on `chunks` but `chunk_embeddings` row remains.
+- C3: `openai.AsyncStream` dir() inspection — confirmed `__aenter__`/`__aexit__` exist.
+- C4: read the test's `text_stream` generator — confirmed no `await asyncio.sleep(0)` between yields, so no scheduling point.
+- C5: regex sample-matched against R0 DDL + R4-shape alternatives.
+- C6: examined `functools.cached_property` source semantics + simulated double-`__init__`.
 
-Output written to `/Users/benjamin/Desktop/flashcardGenerator/CRITIQUE-r0.md`.
+The double-pass protocol caught C1 (worse-than-pre-fix bug introduced by Cycle 1) and C2 (existing latent bug exposed by Cycle 1's fix). Earned its keep.
+
+Output written to `/Users/benjamin/Desktop/flashcardGenerator/CRITIQUE-r0.md` (overwrites Cycle 1's version).

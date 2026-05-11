@@ -73,6 +73,19 @@ def _run_init_db_on(engine):
                 "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1536])"
             )
         )
+        # Mirror the cascade trigger from `init_db()` so cascade-delete
+        # tests against this helper engine see the same behaviour as
+        # production. CRITIQUE-r0.md #C2.
+        conn.execute(
+            text(
+                "CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings "
+                "AFTER DELETE ON chunks "
+                "FOR EACH ROW "
+                "BEGIN "
+                "    DELETE FROM chunk_embeddings WHERE chunk_id = OLD.id; "
+                "END"
+            )
+        )
         conn.commit()
 
 
@@ -352,6 +365,78 @@ def test_chunk_cascade_actually_fires_on_paper_delete(tmp_path):
     db.close()
 
 
+def test_chunk_embeddings_cleaned_up_on_paper_delete(tmp_path):
+    """Deleting a paper cascades to chunks (FK) and chunk_embeddings (trigger).
+
+    The `chunks` FK ON DELETE CASCADE handles the `chunks` rows, but
+    `chunk_embeddings` is a vec0 virtual table that doesn't participate
+    in SQLite's FK system. The `trg_chunks_delete_embeddings` trigger
+    bridges the gap by deleting matching `chunk_embeddings` rows
+    AFTER each `chunks` row is deleted (FK cascade or otherwise).
+
+    Without this test the cascade-leak is invisible because chunks does
+    clean up but chunk_embeddings doesn't — silently producing ghost
+    chunk_ids in KNN results. See CRITIQUE-r0.md #C2.
+    """
+    import struct
+
+    from backend.db.models import Chunk, Paper
+
+    engine = _make_file_engine_with_vec(tmp_path / "cleanup.db")
+    _run_init_db_on(engine)
+
+    SessionLocal = sessionmaker(bind=engine)  # noqa: N806
+    db = SessionLocal()
+    paper = Paper(title="leakable", source="upload")
+    db.add(paper)
+    db.commit()
+    db.refresh(paper)
+    paper_id = paper.id
+
+    chunk = Chunk(
+        paper_id=paper_id,
+        chunk_index=0,
+        text="x",
+        embedding_model_version="m",
+        embedding_status="pending",
+    )
+    db.add(chunk)
+    db.commit()
+    db.refresh(chunk)
+    chunk_id = chunk.id
+
+    # Insert the matching embedding row.
+    with engine.connect() as conn:
+        vec = [0.0] * 1536
+        conn.execute(
+            text(
+                "INSERT INTO chunk_embeddings(chunk_id, embedding) VALUES (:c, :e)"
+            ),
+            {"c": chunk_id, "e": struct.pack(f"{len(vec)}f", *vec)},
+        )
+        conn.commit()
+
+    # Sanity: embedding row exists before delete.
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT count(*) FROM chunk_embeddings")).scalar()
+            == 1
+        )
+
+    # Raw delete on papers — FK cascade removes the chunk;
+    # trigger removes the embedding row.
+    db.execute(text("DELETE FROM papers WHERE id = :id"), {"id": paper_id})
+    db.commit()
+
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM chunks")).scalar() == 0
+        assert (
+            conn.execute(text("SELECT count(*) FROM chunk_embeddings")).scalar()
+            == 0
+        ), "chunk_embeddings row leaked — trigger did not fire"
+    db.close()
+
+
 def test_paper_source_session_id_set_null_on_session_delete(tmp_path):
     """ON DELETE SET NULL on papers.source_session_id must fire when a session
     is deleted — the Paper survives with source_session_id = NULL."""
@@ -434,3 +519,61 @@ def test_init_db_dim_guard_no_op_on_fresh_db(tmp_path):
     with engine.connect() as conn:
         # No raise — table doesn't exist.
         _verify_chunk_embeddings_dim(conn, expected_dim=1536)
+
+
+def test_init_db_dim_guard_accepts_bit_column_type(tmp_path):
+    """The guard recognises bit[N] in addition to float[N] (R4 forward-compat).
+
+    R4 may introduce a `bit[N]` quantised companion table. The Cycle 1
+    regex `r"float\\[(\\d+)\\]"` would have rejected this as "not vec0".
+    Cycle 2's broader regex `(?:float|bit|int8)[N]` accepts it.
+    See CRITIQUE-r0.md #C5.
+    """
+    from backend.db.database import _verify_chunk_embeddings_dim
+
+    engine = _make_file_engine_with_vec(tmp_path / "bit.db")
+    with engine.connect() as conn:
+        conn.execute(
+            text(
+                "CREATE VIRTUAL TABLE chunk_embeddings USING vec0("
+                "chunk_id INTEGER PRIMARY KEY, embedding bit[1536])"
+            )
+        )
+        conn.commit()
+    with engine.connect() as conn:
+        # No raise — bit[1536] at the expected dim passes the guard.
+        _verify_chunk_embeddings_dim(conn, expected_dim=1536)
+
+
+# ---------- timestamp round-trip (CRITIQUE-r0.md #C1) ----------
+
+
+def test_paper_created_at_roundtrips_consistently(tmp_path):
+    """Paper.created_at writes and reads back as a naive datetime — no aware/naive split.
+
+    SQLite's DATETIME doesn't preserve TZ info, and SQLAlchemy's
+    dialect strips it at INSERT. Cycle 1's #7 fix used
+    DateTime(timezone=True) + datetime.now(UTC) (aware) which produced
+    an asymmetric contract (write aware, read naive) and threw
+    TypeError on cross-comparison. Cycle 2's #C1 fix makes _utc_now
+    return a naive value so the round-trip is symmetric.
+    """
+    from datetime import UTC, datetime
+
+    from backend.db.models import Paper
+
+    engine = _make_file_engine_with_vec(tmp_path / "tz.db")
+    _run_init_db_on(engine)
+    SessionLocal = sessionmaker(bind=engine)  # noqa: N806
+    db = SessionLocal()
+    paper = Paper(title="x", source="upload")
+    db.add(paper)
+    db.commit()
+    db.refresh(paper)
+
+    # SQLite reality: stored value is naive UTC.
+    assert paper.created_at.tzinfo is None
+    # And it's comparable to another _utc_now() without aware/naive errors.
+    diff = (datetime.now(UTC).replace(tzinfo=None) - paper.created_at).total_seconds()
+    assert 0 <= diff < 60  # generous window for test flakiness
+    db.close()

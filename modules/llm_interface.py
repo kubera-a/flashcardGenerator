@@ -363,11 +363,20 @@ class LLMInterface:
             stream = await self._open_openai_stream(
                 prompt, system_prompt, **kwargs
             )
-            async for chunk in stream:
-                # OpenAI chunk shape: choices[0].delta.content may be None
-                # for non-content events (role, tool_call, finish_reason).
-                if chunk.choices and chunk.choices[0].delta.content:
-                    yield chunk.choices[0].delta.content
+            # `openai.AsyncStream` is an async-context-manager. Entering it
+            # via `async with` ensures __aexit__ fires on consumer
+            # cancellation (R3 SSE-route territory) and the underlying
+            # HTTP/2 stream is released deterministically. Without this,
+            # cleanup is left to finaliser/GC and can leak connections
+            # under load. Symmetric with the Anthropic branch above.
+            # See CRITIQUE-r0.md #C3 (Cycle 2).
+            async with stream:
+                async for chunk in stream:
+                    # OpenAI chunk shape: choices[0].delta.content may be
+                    # None for non-content events (role, tool_call,
+                    # finish_reason).
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
         else:
             raise ValueError(f"Unsupported LLM provider: {self.provider}")
 

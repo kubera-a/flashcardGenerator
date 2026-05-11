@@ -187,6 +187,27 @@ def _chunk_embeddings_ddl(dim: int) -> str:
 _CHUNK_EMBEDDINGS_DDL = _chunk_embeddings_ddl(1536)
 
 
+# `chunks` FK cascade reaches `chunks` itself but cannot reach the
+# `chunk_embeddings` vec0 virtual table — virtual tables don't participate
+# in SQLite's FK system. Without this trigger, `chunk_embeddings` rows
+# leak whenever their parent `chunks` row is cascade-deleted (e.g. via
+# `DELETE FROM papers` once R1 ships the delete endpoint). Leaked rows
+# still match KNN queries, returning ghost chunk_ids with no row in
+# `chunks` — a silent recall-and-correctness bug.
+#
+# `AFTER DELETE ... FOR EACH ROW` fires once per chunk removed,
+# including the rows removed by FK cascade. `IF NOT EXISTS` keeps
+# `init_db()` idempotent. See CRITIQUE-r0.md finding #C2 (Cycle 2).
+_CHUNK_EMBEDDINGS_DELETE_TRIGGER = (
+    "CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings "
+    "AFTER DELETE ON chunks "
+    "FOR EACH ROW "
+    "BEGIN "
+    "    DELETE FROM chunk_embeddings WHERE chunk_id = OLD.id; "
+    "END"
+)
+
+
 def _verify_chunk_embeddings_dim(conn, expected_dim: int) -> None:
     """Guard against re-running `init_db()` when an existing `chunk_embeddings`
     virtual table was created at a different dimension.
@@ -215,21 +236,29 @@ def _verify_chunk_embeddings_dim(conn, expected_dim: int) -> None:
         # Table doesn't exist yet — IF NOT EXISTS will create it at `expected_dim`.
         return
     existing_sql = row[0] or ""
-    m = re.search(r"float\[(\d+)\]", existing_sql)
+    # Accept any of vec0's supported vector column types: `float[N]`,
+    # `bit[N]`, `int8[N]`. Whitespace inside the brackets and case
+    # variations are tolerated. R4 may introduce `bit[N]` companion
+    # tables; this regex anticipates that without flagging it as a
+    # bug. See CRITIQUE-r0.md #C5 (Cycle 2).
+    m = re.search(
+        r"\b(?:float|bit|int8)\s*\[\s*(\d+)\s*\]", existing_sql, re.IGNORECASE
+    )
     if m is None:
-        # DDL exists but doesn't match the expected shape (e.g. someone
-        # created `chunk_embeddings` as a non-vec0 table). Surface loudly.
+        # DDL exists but doesn't expose a recognised vec0 vector shape.
         raise RuntimeError(
-            "chunk_embeddings exists but its DDL doesn't match the expected "
-            f"vec0 shape `float[N]`: {existing_sql!r}"
+            "chunk_embeddings exists but its DDL doesn't expose a recognised "
+            "vec0 vector column type (expected `float[N]`, `bit[N]`, or "
+            f"`int8[N]`).\n  DDL: {existing_sql!r}"
         )
     actual_dim = int(m.group(1))
     if actual_dim != expected_dim:
         raise RuntimeError(
             f"chunk_embeddings exists with dim={actual_dim} but config "
             f"requests dim={expected_dim}. Migration required: drop the "
-            "virtual table, re-create at the new dim, and re-embed. See "
-            "RAG-DECISIONS §3 and CRITIQUE-r0.md finding #2."
+            "virtual table, re-create at the new dim, and re-embed.\n"
+            f"  DDL: {existing_sql!r}\n"
+            "  See RAG-DECISIONS §3 and CRITIQUE-r0.md finding #2."
         )
 
 
@@ -265,6 +294,11 @@ def init_db() -> None:
         # is a no-op for this table (matching the rest of the
         # migration pattern in run_migrations()).
         conn.execute(text(_chunk_embeddings_ddl(expected_dim)))
+        # Trigger to clean up `chunk_embeddings` rows when their
+        # parent `chunks` row is deleted. FK CASCADE doesn't reach
+        # virtual tables, so without this trigger embedding rows
+        # would leak on every paper delete. See CRITIQUE-r0.md #C2.
+        conn.execute(text(_CHUNK_EMBEDDINGS_DELETE_TRIGGER))
         conn.commit()
 
     # Run migrations for existing databases
