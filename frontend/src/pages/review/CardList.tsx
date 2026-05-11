@@ -5,6 +5,10 @@ interface Props {
   cards: Card[] | undefined;
   cardsLoading: boolean;
   sessionId: number;
+  // R2: paperId is forwarded to each CardEditor so the Explain
+  // panel can scope its retrieval. Null when the session is not
+  // yet linked to a Paper.
+  paperId?: number | null;
   filter: string;
   onFilterChange: (next: string) => void;
   onApprove: (id: number) => void;
@@ -19,6 +23,7 @@ export function CardList({
   cards,
   cardsLoading,
   sessionId,
+  paperId = null,
   filter,
   onFilterChange,
   onApprove,
@@ -52,6 +57,7 @@ export function CardList({
               key={card.id}
               card={card}
               sessionId={sessionId}
+              paperId={paperId}
               onApprove={onApprove}
               onReject={onReject}
               onEdit={onEdit}

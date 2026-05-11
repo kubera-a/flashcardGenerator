@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { sessionsApi, cardsApi, exportApi } from '../api/client';
+import { sessionsApi, cardsApi, exportApi, papersApi } from '../api/client';
 import type {
   Card,
   SessionWithStats,
@@ -60,6 +60,30 @@ export default function ReviewPage() {
       return response.data as Card[];
     },
     enabled: session?.status !== 'processing',
+  });
+
+  // R2: look up the Paper bound to this session, if any, so the
+  // ExplainPanel can scope RAG retrieval to that Paper. Best-effort:
+  // a failure (no Paper exists yet, network blip) leaves paperId
+  // null and the panel falls back to cross-library mode.
+  const { data: linkedPaperId } = useQuery({
+    queryKey: ['session-paper', sessionId],
+    queryFn: async (): Promise<number | null> => {
+      const resp = await papersApi.list({ page: 1, page_size: 200 });
+      const items = (resp.data?.items ?? []) as Array<{
+        id: number;
+        source_session_id: number | null;
+      }>;
+      const sid = Number(sessionId);
+      const match = items.find((p) => p.source_session_id === sid);
+      return match?.id ?? null;
+    },
+    enabled: session?.status !== 'processing',
+    // The session-to-paper binding doesn't change while we're on the
+    // page; cache aggressively. A 5-minute stale window means a user
+    // who just bound a Paper might wait briefly for the chip to
+    // appear — acceptable for v1.
+    staleTime: 5 * 60 * 1000,
   });
 
   const invalidateSessionAndCards = () => {
@@ -247,6 +271,7 @@ export default function ReviewPage() {
           cards={cards}
           cardsLoading={cardsLoading}
           sessionId={Number(sessionId)}
+          paperId={linkedPaperId ?? null}
           filter={filter}
           onFilterChange={setFilter}
           onApprove={(id) => approveMutation.mutate(id)}

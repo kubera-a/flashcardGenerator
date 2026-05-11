@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Card, RejectionType } from '../../types';
 import { renderWithImages } from './renderWithImages';
+import { ExplainPanel } from './ExplainPanel';
 
 // Single-card editor. Owns the local "is editing / is rejecting" UI state and
 // the draft text/reason values; flushes changes upward through the callbacks.
@@ -9,6 +10,10 @@ import { renderWithImages } from './renderWithImages';
 interface Props {
   card: Card;
   sessionId: number;
+  // R2: paperId is the optional bridge from a session-bound card to
+  // its source Paper (via papers.source_session_id). When null,
+  // ExplainPanel falls back to cross-library scope.
+  paperId?: number | null;
   onApprove: (id: number) => void;
   onReject: (id: number, reason: string, type: RejectionType) => void;
   onEdit: (id: number, front: string, back: string) => void;
@@ -32,7 +37,7 @@ function statusColor(status: string): string {
   }
 }
 
-export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAutoCorrect }: Props) {
+export function CardEditor({ card, sessionId, paperId = null, onApprove, onReject, onEdit, onAutoCorrect }: Props) {
   const [mode, setMode] = useState<CardMode>('view');
   const [editFront, setEditFront] = useState(card.front);
   const [editBack, setEditBack] = useState(card.back);
@@ -172,6 +177,17 @@ export function CardEditor({ card, sessionId, onApprove, onReject, onEdit, onAut
               </>
             )}
           </div>
+
+          {/* R2: per-card Explain affordance. paperId is optional —
+              when the card's session isn't yet linked to a Paper the
+              panel falls back to cross-library scope. The card-edit
+              and reject modes hide this to avoid mode collision. */}
+          <ExplainPanel
+            cardId={card.id}
+            cardFront={card.front}
+            cardBack={card.back}
+            paperId={paperId}
+          />
         </>
       )}
     </div>

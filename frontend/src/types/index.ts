@@ -175,3 +175,27 @@ export interface AnkiConnectExportResponse {
   deck_name: string;
   errors: string[];
 }
+
+// RAG Types (R2) — mirror backend/db/schemas.py RAGAnswer / Citation.
+//
+// `page` is nullable because R1 chunks don't yet carry page boundaries
+// (segment_content is paragraph-bounded, not page-bounded). v1.5
+// production-delta — until then, citations either show a page number
+// or just the paper title.
+export interface RAGCitation {
+  chunk_id: number;
+  paper_id: number;
+  page: number | null;
+  quote: string;
+}
+
+export interface RAGAnswer {
+  answer: string;
+  citations: RAGCitation[];
+}
+
+export interface RAGQueryRequest {
+  query: string;
+  paper_id?: number | null;
+  top_k?: number | null;
+}

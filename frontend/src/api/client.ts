@@ -176,3 +176,20 @@ export const papersApi = {
   get: (id: number) => api.get(`/papers/${id}`),
   delete: (id: number) => api.delete(`/papers/${id}`),
 };
+
+// RAG API (R2) — non-streaming surface. The streaming variant ships
+// in R3 against the same request body shape but a different consumer
+// (`@microsoft/fetch-event-source`).
+//
+// Body shape mirrors backend/db/schemas.py RAGQueryRequest. Response
+// is `{answer, citations: [...]}` validated server-side (every
+// citation.chunk_id is in the retrieved set or the API returns 502).
+export interface RAGQueryBody {
+  query: string;
+  paper_id?: number | null;
+  top_k?: number | null;
+}
+
+export const ragApi = {
+  query: (body: RAGQueryBody) => api.post('/rag/query', body),
+};

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import axios, { type CreateAxiosDefaults } from 'axios';
-import { sessionsApi, cardsApi, imagesApi } from '../client';
+import { sessionsApi, cardsApi, imagesApi, ragApi } from '../client';
 
 // `vi.mock` factories run before any module-level code, so we use
 // `vi.hoisted` to construct the shared mock instance early enough that
@@ -139,6 +139,34 @@ describe('cardsApi', () => {
     await cardsApi.getForSession(11, 'pending');
 
     expect(mockInstance.get).toHaveBeenCalledWith('/cards/session/11?status=pending');
+  });
+});
+
+describe('ragApi (R2)', () => {
+  it('query() posts JSON body to /rag/query', async () => {
+    mockInstance.post.mockResolvedValueOnce({
+      data: { answer: 'x', citations: [] },
+    });
+
+    await ragApi.query({ query: 'What is attention?', paper_id: 42, top_k: 3 });
+
+    expect(mockInstance.post).toHaveBeenCalledWith('/rag/query', {
+      query: 'What is attention?',
+      paper_id: 42,
+      top_k: 3,
+    });
+  });
+
+  it('query() omits optional fields when not provided', async () => {
+    mockInstance.post.mockResolvedValueOnce({
+      data: { answer: 'x', citations: [] },
+    });
+
+    await ragApi.query({ query: 'just a question' });
+
+    expect(mockInstance.post).toHaveBeenCalledWith('/rag/query', {
+      query: 'just a question',
+    });
   });
 });
 
