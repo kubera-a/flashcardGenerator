@@ -85,12 +85,15 @@ export async function streamRagQuery(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal,
-    // Default `@microsoft/fetch-event-source` reconnects on any
-    // connection drop. For RAG we don't want that: a mid-stream
-    // failure surfaces as `event: error` and the user clicks
-    // Regenerate. Returning `false` from `openWhenHidden` keeps
-    // the stream open in background tabs (the answer arrives even
-    // if the user switches away momentarily).
+    // Override the library default (`false` = close-on-hidden).
+    // Setting `openWhenHidden: true` keeps the SSE stream open when
+    // the tab is backgrounded — the answer still arrives if the user
+    // momentarily switches tabs (e.g. to look up a related paper).
+    //
+    // Connection-drop retry is a SEPARATE concern, controlled by
+    // `onerror` re-throwing below (we don't want auto-retry on RAG;
+    // a mid-stream failure surfaces as `event: error` and the user
+    // clicks Regenerate). See SURVEY-rag-streaming §Axis C.
     openWhenHidden: true,
     onopen: async (response) => {
       // Reject pre-stream HTTP errors (422 on empty query / bad top_k,

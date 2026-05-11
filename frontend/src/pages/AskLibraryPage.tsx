@@ -67,6 +67,13 @@ export default function AskLibraryPage() {
       cancelInFlight();
       const ac = new AbortController();
       abortRef.current = ac;
+      // CRITIQUE-r3.md #3 — capture the active-stream identity inside
+      // a closure so handlers AND the catch block can verify they're
+      // still the active stream before mutating state. A NEW runStream
+      // that aborts THIS one would otherwise see `setIsPending(false)`
+      // fire from THIS catch after the new run set it to true.
+      const isActive = () => abortRef.current === ac;
+
       setAnswerText('');
       setCitations([]);
       setRetrievedReady(false);
@@ -79,13 +86,23 @@ export default function AskLibraryPage() {
         await streamRagQuery(
           { query, paper_id: null, top_k: 8 },
           {
-            onRetrieved: () => setRetrievedReady(true),
-            onToken: (t) => setAnswerText((prev) => prev + t),
-            onCitations: (cs) => setCitations(cs),
-            onError: (msg) => setStreamError(msg),
+            onRetrieved: () => {
+              if (isActive()) setRetrievedReady(true);
+            },
+            onToken: (t) => {
+              if (isActive()) setAnswerText((prev) => prev + t);
+            },
+            onCitations: (cs) => {
+              if (isActive()) setCitations(cs);
+            },
+            onError: (msg) => {
+              if (isActive()) setStreamError(msg);
+            },
             onDone: () => {
-              setIsPending(false);
-              abortRef.current = null;
+              if (isActive()) {
+                setIsPending(false);
+                abortRef.current = null;
+              }
             },
           },
           ac.signal,
@@ -94,6 +111,11 @@ export default function AskLibraryPage() {
         // Ask Library doesn't have a JSON fallback (R3 ships streaming
         // as the only path for /ask). Surface the connection failure
         // as an error banner; Regenerate reissues.
+        //
+        // CRITIQUE-r3.md #3 — if we're no longer the active stream
+        // (a Regenerate took over), skip ALL state mutations. Otherwise
+        // we'd race with the new run and produce isPending strobing.
+        if (!isActive()) return;
         if (ac.signal.aborted) {
           setIsPending(false);
           return;
@@ -203,7 +225,19 @@ export default function AskLibraryPage() {
           aria-label="Answer"
           data-testid="ask-library-answer"
         >
-          <div className="ask-library-page__answer-text">{answerText}</div>
+          {/* CRITIQUE-r3.md #4 — `aria-live="polite"` so screen readers
+              announce the streaming text as tokens arrive.
+              `aria-atomic="false"` tells the AT to announce only the
+              delta, not re-read the entire growing accumulator on each
+              update (the "full re-read" behaviour is unusable for a
+              real-time stream). */}
+          <div
+            className="ask-library-page__answer-text"
+            aria-live="polite"
+            aria-atomic="false"
+          >
+            {answerText}
+          </div>
 
           {footnoteGroups.length > 0 && (
             <section

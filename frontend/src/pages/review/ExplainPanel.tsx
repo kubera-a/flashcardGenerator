@@ -80,6 +80,12 @@ export function ExplainPanel({
     cancelInFlight();
     const ac = new AbortController();
     abortRef.current = ac;
+    // CRITIQUE-r3.md #3 — capture this stream's identity. Handlers and
+    // the catch block must verify they're still the active stream
+    // before mutating state. Without this guard, a Regenerate that
+    // aborts THIS stream produces a stale-closure race: THIS catch's
+    // `setIsPending(false)` fires after the new run's `setIsPending(true)`.
+    const isActive = () => abortRef.current === ac;
 
     setAnswerText('');
     setCitations([]);
@@ -91,13 +97,23 @@ export function ExplainPanel({
       await streamRagQuery(
         { query: queryText, paper_id: paperId, top_k: 3 },
         {
-          onRetrieved: () => setRetrievedReady(true),
-          onToken: (t) => setAnswerText((prev) => prev + t),
-          onCitations: (cs) => setCitations(cs),
-          onError: (msg) => setStreamError(msg),
+          onRetrieved: () => {
+            if (isActive()) setRetrievedReady(true);
+          },
+          onToken: (t) => {
+            if (isActive()) setAnswerText((prev) => prev + t);
+          },
+          onCitations: (cs) => {
+            if (isActive()) setCitations(cs);
+          },
+          onError: (msg) => {
+            if (isActive()) setStreamError(msg);
+          },
           onDone: () => {
-            setIsPending(false);
-            abortRef.current = null;
+            if (isActive()) {
+              setIsPending(false);
+              abortRef.current = null;
+            }
           },
         },
         ac.signal,
@@ -109,6 +125,11 @@ export function ExplainPanel({
       // the same query may still succeed via the JSON path because
       // pre-stream HTTP errors only block streaming, not the broader
       // backend (e.g. an old proxy stripping `text/event-stream`).
+      //
+      // CRITIQUE-r3.md #3 — if we're no longer the active stream
+      // (a Regenerate took over), skip the fallback AND any state
+      // mutations. The new run owns the state now.
+      if (!isActive()) return;
       if (ac.signal.aborted) {
         setIsPending(false);
         return;
@@ -125,10 +146,12 @@ export function ExplainPanel({
         if (isFatal) {
           console.warn('Stream open failed; JSON fallback also failed', err);
         }
-        setStreamError(getErrorMessage(jsonErr));
+        if (isActive()) setStreamError(getErrorMessage(jsonErr));
       } finally {
-        setIsPending(false);
-        abortRef.current = null;
+        if (isActive()) {
+          setIsPending(false);
+          abortRef.current = null;
+        }
       }
     }
   }, [cancelInFlight, paperId, queryText, runFallbackJsonQuery]);
@@ -202,7 +225,18 @@ export function ExplainPanel({
 
           {(answerText || citations.length > 0) && (
             <>
-              <div className="explain-panel__answer">{answerText}</div>
+              {/* CRITIQUE-r3.md #4 — `aria-live="polite"` so screen
+                  readers announce the streaming text as tokens arrive.
+                  `aria-atomic="false"` makes the AT announce only the
+                  delta, not re-read the entire growing accumulator on
+                  each token update. */}
+              <div
+                className="explain-panel__answer"
+                aria-live="polite"
+                aria-atomic="false"
+              >
+                {answerText}
+              </div>
               {citations.length > 0 && (
                 <div
                   className="explain-panel__citations"

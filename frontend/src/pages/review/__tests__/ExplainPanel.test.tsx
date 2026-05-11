@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import { renderWithProvidersAndUser, mockAxiosResponse } from '../../../test/render-with-providers';
+import { makeStreamScript } from '../../../test/stream-script';
 import { ExplainPanel } from '../ExplainPanel';
-import type { RagStreamHandlers, StreamRetrievedItem } from '../../../api/rag-stream';
 import { FatalStreamError } from '../../../api/rag-stream';
-import type { RAGCitation, RAGQueryRequest } from '../../../types';
 
 // Mock the streaming module + axios client so the panel never hits
 // the network. The streaming mock is what's actively exercised in
@@ -29,45 +28,9 @@ vi.mock('../../../api/client', () => ({
 import { streamRagQuery } from '../../../api/rag-stream';
 import { ragApi } from '../../../api/client';
 
-// Helper: drive a streamRagQuery mock through the canonical event
-// sequence (retrieved → tokens → citations → done). Each call to
-// `streamRagQuery` is a one-shot async run — the mock can be set per
-// test to control exactly which handlers fire.
-type ScriptEvent =
-  | { type: 'retrieved'; data: StreamRetrievedItem[] }
-  | { type: 'token'; data: string }
-  | { type: 'citations'; data: RAGCitation[] }
-  | { type: 'error'; data: string };
-
-function makeStreamScript(events: ScriptEvent[]) {
-  return async (
-    _body: RAGQueryRequest,
-    handlers: RagStreamHandlers,
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    for (const ev of events) {
-      if (signal?.aborted) return;
-      // Yield each event in a microtask so React can re-render
-      // between them (the test asserts intermediate states).
-      await Promise.resolve();
-      switch (ev.type) {
-        case 'retrieved':
-          handlers.onRetrieved?.(ev.data);
-          break;
-        case 'token':
-          handlers.onToken?.(ev.data);
-          break;
-        case 'citations':
-          handlers.onCitations?.(ev.data);
-          break;
-        case 'error':
-          handlers.onError?.(ev.data);
-          break;
-      }
-    }
-    handlers.onDone?.();
-  };
-}
+// CRITIQUE-r3.md #5 — `makeStreamScript` extracted to
+// `frontend/src/test/stream-script.ts` (was duplicated here and in
+// AskLibraryPage.test.tsx; one update site now).
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -331,5 +294,56 @@ describe('ExplainPanel', () => {
     expect(
       screen.queryByRole('dialog', { name: /citation details/i }),
     ).not.toBeInTheDocument();
+  });
+
+  // CRITIQUE-r3.md #4 — streaming answer text must be inside an
+  // `aria-live="polite"` region so screen-reader users hear tokens
+  // arrive. A regression that drops the attribute makes the streaming
+  // surface invisible to AT.
+  it('wraps the streaming answer in an aria-live region', async () => {
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'streaming answer text' },
+        { type: 'citations', data: [] },
+      ]),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <ExplainPanel cardId={1} cardFront="Q" cardBack="A" paperId={42} />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^explain$/i }));
+    const answer = await screen.findByText(/streaming answer text/i);
+    // The answer node is the live region itself.
+    expect(answer).toHaveAttribute('aria-live', 'polite');
+    expect(answer).toHaveAttribute('aria-atomic', 'false');
+  });
+
+  // CRITIQUE-r3.md #11 — when ExplainPanel unmounts mid-stream, the
+  // cleanup useEffect must abort the in-flight stream. A regression
+  // that drops the cleanup would only surface as a console warning,
+  // easy to miss in CI. This test verifies the AbortSignal fires.
+  it('aborts the in-flight stream when the panel unmounts', async () => {
+    const abortSpy = vi.fn();
+    vi.mocked(streamRagQuery).mockImplementation(
+      async (_body, _handlers, signal) => {
+        signal?.addEventListener('abort', abortSpy);
+        // Never resolve — simulate an in-flight stream.
+        await new Promise(() => {});
+      },
+    );
+
+    const { user, unmount } = renderWithProvidersAndUser(
+      <ExplainPanel cardId={1} cardFront="Q" cardBack="A" paperId={42} />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^explain$/i }));
+    await waitFor(() => {
+      expect(streamRagQuery).toHaveBeenCalled();
+    });
+
+    unmount();
+    expect(abortSpy).toHaveBeenCalled();
   });
 });

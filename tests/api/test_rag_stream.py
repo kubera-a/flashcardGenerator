@@ -222,11 +222,22 @@ def test_stream_happy_path_emits_retrieved_tokens_citations(
     events = _parse_sse_events(lines)
     types = [e["event"] for e in events]
 
-    # Sequence: retrieved → 3× token → citations. There may be ping
-    # comments interleaved, but those are stripped by _parse_sse_events.
+    # CRITIQUE-r3.md #13 — structural ordering assertion. Sequence is
+    # exactly one `retrieved`, followed by one-or-more `token`, then
+    # exactly one `citations`. A regression that interleaved (e.g. a
+    # token appearing before `retrieved`, or after `citations`) would
+    # not be caught by the prior `count >= 3` assertion.
     assert types[0] == "retrieved"
-    assert types.count("token") >= 3
     assert types[-1] == "citations"
+    # Every intermediate event must be a token. No other event types
+    # allowed in the middle of the sequence.
+    assert all(t == "token" for t in types[1:-1]), (
+        f"Expected only 'token' between retrieved and citations; got {types}"
+    )
+    assert types.count("token") >= 3
+    # Sanity: only one retrieved and only one citations event.
+    assert types.count("retrieved") == 1
+    assert types.count("citations") == 1
 
     # The retrieved event carries the seeded chunk's metadata.
     retrieved_event = events[0]
@@ -290,6 +301,14 @@ def test_stream_empty_retrieval_emits_empty_retrieved_and_citations(
     assert types[-1] == "citations"
     assert events[-1]["data"] == []
 
+    # CRITIQUE-r3.md #13 — between retrieved and citations only token
+    # events are valid (zero or more — this test allows zero).
+    assert all(t == "token" for t in types[1:-1]), (
+        f"Unexpected event type between retrieved and citations: {types}"
+    )
+    assert types.count("retrieved") == 1
+    assert types.count("citations") == 1
+
 
 # ---------- (3) mid-stream OverloadedError ----------
 
@@ -333,10 +352,18 @@ def test_stream_mid_stream_overloaded_error_emits_error_event(
     events = _parse_sse_events(lines)
     types = [e["event"] for e in events]
 
-    # At least one token event before the error (mid-stream, not pre-stream).
-    assert "retrieved" in types
-    assert types.count("token") >= 1
+    # CRITIQUE-r3.md #13 — structural mid-stream-error sequence:
+    # retrieved → token+ → error (terminal). No citations.
+    assert types[0] == "retrieved"
     assert types[-1] == "error"
+    assert types.count("token") >= 1
+    # Every event between the first (retrieved) and last (error) is a token.
+    assert all(t == "token" for t in types[1:-1]), (
+        f"Unexpected event between retrieved and error: {types}"
+    )
+    # Exactly one retrieved and one error.
+    assert types.count("retrieved") == 1
+    assert types.count("error") == 1
 
     # The error event surfaces the classified type (`overloaded_error`)
     # from the body, not the (incorrect) status code.
@@ -389,9 +416,18 @@ def test_stream_citation_hallucination_emits_error_event(
     events = _parse_sse_events(lines)
     types = [e["event"] for e in events]
 
+    # CRITIQUE-r3.md #13 — same structural sequence as the mid-stream
+    # error test, but the error is emitted by the post-stream citation
+    # validator rather than an SDK exception. Sequence is still:
+    # retrieved → token+ → error.
     assert types[0] == "retrieved"
-    assert "token" in types  # tokens flowed before validation caught the bad cid
     assert types[-1] == "error"
+    assert types.count("token") >= 1
+    assert all(t == "token" for t in types[1:-1]), (
+        f"Unexpected event between retrieved and error: {types}"
+    )
+    assert types.count("retrieved") == 1
+    assert types.count("error") == 1
 
     # Error message names the failure mode clearly so a UI banner can
     # tell the user why Regenerate is the recovery path.
@@ -431,3 +467,105 @@ def test_stream_rejects_out_of_range_top_k_with_422(client):
     )
     assert resp.status_code == 422
     assert "top_k" in resp.json()["detail"]
+
+
+# ---------- (6) pre-stream typed-exception classification ----------
+#
+# CRITIQUE-r3.md #1 regression: an unguarded `except APIStatusError`
+# would swallow `RateLimitError` (429) and `InternalServerError` (500)
+# subclasses and feed them through `_classify_anthropic_error`, which
+# only knows about the SDK-bug-#1258 mid-stream-via-200 envelope.
+# A real 429 has no `body.error.type`, so it would degrade to the
+# generic `"api_error"` string — losing the actionable class name.
+#
+# The fix gates the body-reader on `status_code == 200`. For real HTTP
+# error codes we emit `upstream_error: RateLimitError` etc.
+
+
+def test_stream_pre_stream_rate_limit_error_surfaces_typed_name(
+    client, db_session, monkeypatch
+):
+    """An Anthropic 429 pre-stream surfaces as `upstream_error: RateLimitError`.
+
+    Before the fix this would have routed through the body-reader and
+    emitted `upstream_error: api_error` (since the 429 envelope has no
+    `body.error.type` in the SDK-bug-#1258 sense — it's a real HTTP
+    error, not the tunneled mid-stream variant).
+    """
+    v = [0.5 / (1536**0.5)] * 1536
+    paper, [_cid] = _seed_paper(db_session, "P-RL", ["chunk"], v)
+    _patch_embed(monkeypatch, v)
+
+    # `RateLimitError` is a subclass of `APIStatusError`. Construct one
+    # with the real 429 status code, NOT the 200 SDK-bug shape.
+    rate_limit = anthropic.RateLimitError(
+        message="rate limited",
+        response=httpx.Response(
+            status_code=429,
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        ),
+        body={"error": {"type": "rate_limit_error", "message": "slow down"}},
+    )
+
+    # No tokens yielded before the exception — this is the pre-stream
+    # exhaust case (retry already consumed its budget upstream).
+    _patch_llm_stream(monkeypatch, [], mid_stream_exc=rate_limit)
+
+    with client.stream(
+        "POST",
+        "/api/v1/rag/query/stream",
+        json={"query": "anything", "paper_id": paper.id},
+    ) as r:
+        assert r.status_code == 200
+        lines = list(r.iter_lines())
+
+    events = _parse_sse_events(lines)
+    types = [e["event"] for e in events]
+
+    # Sequence: retrieved → error. No tokens (the LLM exception fired
+    # before any chunks were yielded).
+    assert types[0] == "retrieved"
+    assert types[-1] == "error"
+    assert "token" not in types
+    assert "citations" not in types
+
+    # The error event carries the typed class name, NOT the generic
+    # body-reader fallback `"api_error"`.
+    error_payload = events[-1]["data"]
+    assert "RateLimitError" in error_payload, (
+        f"Expected typed class name; got: {error_payload}"
+    )
+
+
+def test_stream_pre_stream_internal_server_error_surfaces_typed_name(
+    client, db_session, monkeypatch
+):
+    """An Anthropic 500 pre-stream surfaces as `upstream_error: InternalServerError`."""
+    v = [0.5 / (1536**0.5)] * 1536
+    paper, [_cid] = _seed_paper(db_session, "P-500", ["chunk"], v)
+    _patch_embed(monkeypatch, v)
+
+    server_err = anthropic.InternalServerError(
+        message="server boom",
+        response=httpx.Response(
+            status_code=500,
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        ),
+        body={"error": {"type": "api_error", "message": "internal"}},
+    )
+
+    _patch_llm_stream(monkeypatch, [], mid_stream_exc=server_err)
+
+    with client.stream(
+        "POST",
+        "/api/v1/rag/query/stream",
+        json={"query": "anything", "paper_id": paper.id},
+    ) as r:
+        assert r.status_code == 200
+        lines = list(r.iter_lines())
+
+    events = _parse_sse_events(lines)
+    error_payload = events[-1]["data"]
+    assert "InternalServerError" in error_payload, (
+        f"Expected typed class name; got: {error_payload}"
+    )

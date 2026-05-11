@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import { renderWithProvidersAndUser } from '../../test/render-with-providers';
+import { makeStreamScript } from '../../test/stream-script';
 import AskLibraryPage from '../AskLibraryPage';
 
 vi.mock('../../api/rag-stream', async () => {
@@ -14,46 +15,11 @@ vi.mock('../../api/rag-stream', async () => {
   };
 });
 
-import type { RagStreamHandlers, StreamRetrievedItem } from '../../api/rag-stream';
 import { streamRagQuery } from '../../api/rag-stream';
-import type { RAGCitation, RAGQueryRequest } from '../../types';
 
-// Drive the streamRagQuery mock through a scripted sequence of events.
-// Mirrors the helper in ExplainPanel.test.tsx; kept duplicated here so
-// each test file is self-contained (vitest module isolation).
-type ScriptEvent =
-  | { type: 'retrieved'; data: StreamRetrievedItem[] }
-  | { type: 'token'; data: string }
-  | { type: 'citations'; data: RAGCitation[] }
-  | { type: 'error'; data: string };
-
-function makeStreamScript(events: ScriptEvent[]) {
-  return async (
-    _body: RAGQueryRequest,
-    handlers: RagStreamHandlers,
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    for (const ev of events) {
-      if (signal?.aborted) return;
-      await Promise.resolve();
-      switch (ev.type) {
-        case 'retrieved':
-          handlers.onRetrieved?.(ev.data);
-          break;
-        case 'token':
-          handlers.onToken?.(ev.data);
-          break;
-        case 'citations':
-          handlers.onCitations?.(ev.data);
-          break;
-        case 'error':
-          handlers.onError?.(ev.data);
-          break;
-      }
-    }
-    handlers.onDone?.();
-  };
-}
+// CRITIQUE-r3.md #5 — `makeStreamScript` extracted to
+// `frontend/src/test/stream-script.ts` (was duplicated here and in
+// ExplainPanel.test.tsx).
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -186,5 +152,51 @@ describe('AskLibraryPage', () => {
     });
     expect(await screen.findByText(/second answer/i)).toBeInTheDocument();
     expect(screen.queryByText(/first answer/i)).not.toBeInTheDocument();
+  });
+
+  // CRITIQUE-r3.md #4 — streaming answer text must be inside an
+  // `aria-live="polite"` region so screen readers announce tokens
+  // as they arrive.
+  it('wraps the streaming answer in an aria-live region', async () => {
+    vi.mocked(streamRagQuery).mockImplementation(
+      makeStreamScript([
+        { type: 'retrieved', data: [] },
+        { type: 'token', data: 'live region content' },
+        { type: 'citations', data: [] },
+      ]),
+    );
+
+    const { user } = renderWithProvidersAndUser(<AskLibraryPage />);
+    await user.type(screen.getByLabelText(/^question$/i), 'q');
+    await user.click(screen.getByRole('button', { name: /^ask$/i }));
+
+    const answer = await screen.findByText(/live region content/i);
+    expect(answer).toHaveAttribute('aria-live', 'polite');
+    expect(answer).toHaveAttribute('aria-atomic', 'false');
+  });
+
+  // CRITIQUE-r3.md #11 — when AskLibraryPage unmounts mid-stream the
+  // cleanup useEffect must abort the in-flight stream. Without this
+  // an answer the user will never see keeps streaming bytes.
+  it('aborts the in-flight stream when the page unmounts', async () => {
+    const abortSpy = vi.fn();
+    vi.mocked(streamRagQuery).mockImplementation(
+      async (_body, _handlers, signal) => {
+        signal?.addEventListener('abort', abortSpy);
+        // Never resolve — simulate an in-flight stream.
+        await new Promise(() => {});
+      },
+    );
+
+    const { user, unmount } = renderWithProvidersAndUser(<AskLibraryPage />);
+    await user.type(screen.getByLabelText(/^question$/i), 'q');
+    await user.click(screen.getByRole('button', { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(streamRagQuery).toHaveBeenCalled();
+    });
+
+    unmount();
+    expect(abortSpy).toHaveBeenCalled();
   });
 });

@@ -535,32 +535,56 @@ async def query_stream(
             tokens_yielded += 1
             yield {"type": "token", "data": chunk}
     except anthropic.APIStatusError as exc:
-        # Anthropic SDK quirk: mid-stream errors arrive as
-        # APIStatusError with status_code=200. The real type is in the
-        # body (see _classify_anthropic_error). Issue #1258 in the SDK.
-        err_type = _classify_anthropic_error(exc)
-        logger.warning(
-            "RAG stream Anthropic mid-stream error: type=%s tokens_yielded=%d",
-            err_type,
-            tokens_yielded,
-        )
-        yield {
-            "type": "error",
-            "data": f"upstream_error: {err_type}",
-        }
+        # CRITIQUE-r3.md #1 — `anthropic.RateLimitError` and
+        # `anthropic.InternalServerError` inherit from `APIStatusError`,
+        # so an unguarded catch swallows real 429s/500s and feeds them
+        # through `_classify_anthropic_error` (which only knows how to
+        # read the body for SDK-bug-#1258 mid-stream 200 envelopes).
+        # Gate on `status_code == 200`: that's the only case where the
+        # body carries the actual error type. For real HTTP errors,
+        # surface the exception class name (`RateLimitError`, etc.) so
+        # the frontend banner can tell the user what to do next.
+        if exc.status_code == 200:
+            # SDK bug #1258 — mid-stream Anthropic error tunneled through
+            # HTTP 200. Read body.error.type for the real classification.
+            err_type = _classify_anthropic_error(exc)
+            logger.warning(
+                "RAG stream Anthropic mid-stream error: type=%s tokens_yielded=%d",
+                err_type,
+                tokens_yielded,
+            )
+            yield {
+                "type": "error",
+                "data": f"upstream_error: {err_type}",
+            }
+        else:
+            # Real HTTP status code (429, 500, 503, 400, ...). Surface
+            # the typed exception name so the frontend can distinguish
+            # rate-limit from server-error from auth-failure.
+            logger.warning(
+                "RAG stream Anthropic HTTP %d: %s tokens_yielded=%d",
+                exc.status_code,
+                type(exc).__name__,
+                tokens_yielded,
+            )
+            yield {
+                "type": "error",
+                "data": f"upstream_error: {type(exc).__name__}",
+            }
         return
     except (
-        anthropic.RateLimitError,
         anthropic.APIConnectionError,
-        anthropic.InternalServerError,
         openai.RateLimitError,
         openai.APIConnectionError,
         openai.InternalServerError,
         openai.APIError,
     ) as exc:
-        # Typed pre-stream / mid-stream errors. The `_RETRY_LLM` policy
-        # on the open coroutine already exhausted its budget before this
-        # surfaces; we don't retry again.
+        # Typed pre-stream / mid-stream errors NOT caught by the
+        # `APIStatusError` branch above (connection errors lack a
+        # status_code; OpenAI's hierarchy doesn't share Anthropic's
+        # `APIStatusError` superclass). The `_RETRY_LLM` policy on
+        # the open coroutine already exhausted its budget before
+        # this surfaces; we don't retry again.
         logger.warning(
             "RAG stream LLM error: %s tokens_yielded=%d",
             type(exc).__name__,
