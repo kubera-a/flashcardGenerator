@@ -102,3 +102,78 @@ Of the above, **B1.1 (vector search for similar cards)** is the most natural sin
 - **Directly improves the core value prop** without requiring a product pivot
 
 A `/survey` on B1.1 will produce `SURVEY.md` with a comparison table the user can reason from. Other avenues remain candidates for future loops.
+
+---
+
+## C. RAG v1 deferrals (consolidation from R0–R4 review cycles + FINAL-CRITIQUE-RAG)
+
+Added 2026-05-12 after the RAG v1 arc closed. Per FINAL-CRITIQUE-RAG.md's recommendation, this section is the **single durable home** for every deferral surfaced during R0–R4 — was previously spread across 13 documents.
+
+### C1 — Production-correctness gaps that survived the arc
+
+| # | Item | Source SHA / file | Severity |
+|---|---|---|---|
+| C1.1 | **Bit-quantization v1.5 backfill cron** — `chunk_embeddings_bit` is populated only when the flag is on at insert time. The R4 fix added a startup warning + per-query fallback to the float path, but a non-empty existing corpus is never backfilled when the flag is flipped. Need: a CLI script (or backend admin endpoint) that walks `chunks` and rewrites `chunk_embeddings_bit` rows; a follow-up "warning clears" check. | `REVIEW-R4-hardening.md` §12, `backend/services/rag_service.py` `_retrieve_bit_quantized` | **High** |
+| C1.2 | **REVIEW-R2-explain.md was never produced** — R2 (citation-first JSON, `validate_citations`) is the most consequential RAG milestone and is the only one without an audit-trail REVIEW doc. The other four milestones (R0/R1/R3/R4) each have one. Author retroactively from `git log feature/rag-r1-ingestion..feature/rag-r2-explain` + the two CRITIQUE docs. | FINAL-CRITIQUE-RAG.md CRITICAL-2 | **High** |
+| C1.3 | **REVIEW docs frozen pre-Cycle-2** — every R{N} REVIEW.md's "Completed at" SHA predates its final Cycle-2 commit by 2–3 commits. They never got refreshed after the closeout protocol's review cycles. Add a closeout step that refreshes the REVIEW's commit list + acceptance-criteria table after both cycles. | FINAL-CRITIQUE-RAG.md HIGH-1 | Medium-High |
+| C1.4 | **`embedding_status='pending'` recovery loop** — R0 promised a cron-driven backfill for chunks whose embedding API call failed. The status column exists; the backfill code was never written. Land a `scripts/backfill_pending_embeddings.py` or a startup-hook. | `RAG-DECISIONS.md` §2.2 Lifecycle, `backend/db/models.py:Chunk.embedding_status` | Medium |
+| C1.5 | **N+1 in `_paper_to_response` lazy-load over `paper.chunks`** — at page_size=20 → 21 queries per list call. Documented in R1 Cycle-1 #4, deferred. Eager-load with `selectinload` or aggregate into a single query. | R1 Cycle 1 #4 | Medium |
+
+### C2 — Cross-cutting documentation drift (must fix before any RAG branch merges)
+
+| # | Item | Location | Action |
+|---|---|---|---|
+| C2.1 | `docs/decisions/0001-llm-provider-strategy.md:42` still says "hand-rolled `time.sleep(5)` + recursive call" — pre-tenacity narrative, never refreshed. | `docs/decisions/0001-llm-provider-strategy.md:42` | Rewrite the retry paragraph to describe `_RETRY_LLM` + the post-iter-A expanded exception tuple. |
+| C2.2 | `ARCHITECTURE.md` db schema section doesn't mention `papers`, `chunks`, `chunk_embeddings`, or any RAG endpoints. | `ARCHITECTURE.md` §db schema (around line 244) | Add a paragraph + Mermaid diagram covering the RAG schema. |
+| C2.3 | `RAG-DECISIONS.md:67` mutated `'zotero'` → `'manual'` despite the doc's preamble forbidding silent drift. The change was intentional (R1 shipped `'manual'`); the preamble was simply not honored. | `RAG-DECISIONS.md:67` (already updated; record process gap) | Add a "Revision Log" section to RAG-DECISIONS.md mirroring `ROADMAP.md`'s pattern. |
+| C2.4 | `REVIEW-R4-hardening.md` references constants and code that pre-date the Cycle-2 fixes (e.g., `PAPER_ID_OVERFETCH_MAX = 400` vs shipped 600; pre-cycle-2 `getErrorMessage` body). | `REVIEW-R4-hardening.md:275, 459-477` | Refresh both sections to match shipped code. |
+
+### C3 — Frontend production-readiness gaps
+
+| # | Item | Location | Severity |
+|---|---|---|---|
+| C3.1 | **`useMutation` lacks AbortSignal in pagination loop** — `frontend/src/pages/ReviewPage.tsx` Card→Paper bridge loop doesn't honor unmount; up to 49 wasted requests on mid-loop navigation. | `frontend/src/pages/ReviewPage.tsx` | Medium |
+| C3.2 | **AskLibrary scope UI** — when `paper_id=null` the user has no visual confirmation they're querying the whole library. Surface a "scoped to library" chip. | `frontend/src/pages/AskLibraryPage.tsx` | Low |
+| C3.3 | **RelatedPapersChip popover doesn't re-fetch on card edit** — if the user edits a card's text, the related-papers query is stale. | `frontend/src/pages/review/RelatedPapersChip.tsx` | Low |
+| C3.4 | **CitationPanel passage view doesn't fetch the full chunk text** — currently uses the LLM's `quote` field directly. R3's PaperDetailPage should expand this. | `frontend/src/pages/review/ExplainPanel.tsx` `CitationPanel` | Low |
+
+### C4 — Test-fixture and golden-corpus quality
+
+| # | Item | Location | Severity |
+|---|---|---|---|
+| C4.1 | **`golden_corpus.py` keyword-basis embedding is too easy** — 100% recall@3 on synthetic queries; doesn't honestly defend the 70% bar. Land a hand-labelled 30-50 query/chunk pair fixture using real OpenAI embeddings (gated behind `RUN_INTEGRATION_TESTS=1`). | `tests/rag/golden_corpus.py` | Medium |
+| C4.2 | **No integration test exercises real OpenAI embeddings** — every test mocks `EmbeddingInterface.embed`. If the actual SDK shape changes, our tests stay green. Add one opt-in integration test. | `tests/rag/test_retrieval_golden.py` | Low |
+| C4.3 | **`db_engine` fixture mirrors `init_db()` DDL by hand** — drift risk: if production `init_db` evolves, the test fixture won't auto-track. Make the fixture import + invoke the production code instead. | `tests/conftest.py` | Low |
+
+### C5 — Architectural "Elevate" items (still deferred from M1–M7 ROADMAP)
+
+| # | Item | Original deferral SHA | Notes |
+|---|---|---|---|
+| C5.1 | **Strategy-pattern provider abstraction** for `LLMInterface` | ROADMAP M2 Elevate | More valuable now that R0 added a streaming variant — the `if self.provider == "openai"` branches in both methods are starting to bite. |
+| C5.2 | **`pydantic_settings.BaseSettings`** for `config/settings.py` | ROADMAP M3 Elevate | Even more relevant now: R0 added `EMBEDDING_CONFIG`, R4 added more env vars. The `os.getenv` count is climbing. |
+| C5.3 | **`structlog`** for the backend | ROADMAP M4 Elevate | R3's streaming codepath is hard to debug with stdlib `logger.info` — JSON-structured fields would help correlate session → retrieve → generate. |
+| C5.4 | **`session_service.py` (867 lines) refactor + tests** | M5 deferred | Still the biggest single test gap. |
+| C5.5 | **Anthropic native citations API (A3)** for Anthropic streaming | RAG-DECISIONS §2.3, SURVEY-rag-citations | Activate when `provider=anthropic` AND hallucinations are reported. |
+
+### C6 — Process improvements for future loops
+
+| # | Observation | Recommendation |
+|---|---|---|
+| C6.1 | **8 consecutive milestones** (M5, M6, M7, R0, R1, R2, R3, R4) had Cycle 2 catch a real bug introduced by Cycle 1. This is not noise. | Add an explicit Cycle 1 sub-step: "for each fix, list 2–3 adjacent code paths that share the same pattern, and add a regression test for each." Compresses the catch into Cycle 1 and halves `/team-critique` cost per milestone. Per FINAL-CRITIQUE-RAG §"Empirical observations". |
+| C6.2 | **Review-loop agents consistently stop after Cycle 1's `/team-critique`** — every single one in this loop (M6, M7, R0, R1, R2, R3, R4) needed a SendMessage push to complete the protocol. | Either (a) change the `/team-critique` skill so it doesn't return control after writing CRITIQUE.md, or (b) write a wrapper skill `/review-loop-x2` that orchestrates `/team-critique` + `/critique-fix` × 2 internally. |
+| C6.3 | **REVIEW docs froze pre-Cycle-2** every time. The closeout protocol's review cycles run AFTER the implementation agent writes REVIEW.md. | Make REVIEW refresh part of the Cycle-2-fix commit, not the implementation agent's responsibility. |
+
+### Merge-order for the 7 open PR branches (per FINAL-CRITIQUE-RAG)
+
+The branches must merge in this order; every branch was rooted off the previous + the research bundle. Verified via `git merge-base`.
+
+1. `fix/post-loop-doc-drift-and-tenacity` — **MUST go first**. Resolves the CRITICAL-1 from FINAL-CRITIQUE-RAG: the `_RETRY_LLM` tuple expansion (`OverloadedError`, `APITimeoutError`, etc.). The RAG arc was rooted off main BEFORE this fix landed, so R0–R4 ship without it unless this branch merges first.
+2. `feature/rag-papers-research` — the planning docs (BRAINSTORM, critiques, surveys, RAG-DECISIONS, ROADMAP-RAG).
+3. `feature/rag-r0-pre-work` — substrate.
+4. `feature/rag-r1-ingestion` — Library + ingestion.
+5. `feature/rag-r2-explain` — RAG core + Explain.
+6. `feature/rag-r3-streaming` — SSE + Ask Library.
+7. `feature/rag-r4-hardening` — Find-related-papers + hardening.
+8. *(this branch)* `feature/rag-arc-closeout` — FINAL-CRITIQUE-RAG.md + this NEXT-STEPS update.
+
+After merge, **rebase** any future RAG branches over the merged main so they inherit the iter-A `_RETRY_LLM` expansion.
