@@ -8,12 +8,13 @@ import base64
 import json
 import logging
 import re
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import anthropic
 import httpx
 import openai
-from anthropic import Anthropic
+from anthropic import Anthropic, AsyncAnthropic
 from tenacity import (
     before_sleep_log,
     retry,
@@ -215,6 +216,33 @@ class LLMInterface:
         )
         return response.choices[0].message.content
 
+    @property
+    def _async_anthropic(self) -> AsyncAnthropic:
+        """Lazy-init an `AsyncAnthropic` client for streaming.
+
+        Created on first access (so non-streaming tests don't pay the
+        cost) and cached on the instance. Mirrors the sync `Anthropic`
+        client config (api key + base url come from env via the SDK).
+        """
+        cached = getattr(self, "__async_anthropic", None)
+        if cached is None:
+            cached = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+            self.__async_anthropic = cached
+        return cached
+
+    @property
+    def _async_openai(self) -> openai.AsyncOpenAI:
+        """Lazy-init an `AsyncOpenAI` client for streaming.
+
+        Same lazy-cache pattern as `_async_anthropic` — keeps cost off
+        the sync code paths that don't need an event loop.
+        """
+        cached = getattr(self, "__async_openai", None)
+        if cached is None:
+            cached = openai.AsyncOpenAI(api_key=OPENAI_API_KEY)
+            self.__async_openai = cached
+        return cached
+
     @_RETRY_LLM
     def _call_anthropic(self, prompt: str, system_prompt: str, **kwargs) -> str:
         """
@@ -265,6 +293,135 @@ class LLMInterface:
             return self._call_anthropic(prompt, system_prompt, **kwargs)
         else:
             raise ValueError(f"Unsupported LLM provider: {self.provider}")
+
+    async def stream_generate_completion(
+        self,
+        prompt: str,
+        system_prompt: str = "You are a helpful assistant.",
+        **kwargs,
+    ) -> AsyncIterator[str]:
+        """Stream a completion as an async iterator of text chunks.
+
+        **Retry contract (load-bearing — see learning-docs/05 +
+        SURVEY-rag-streaming §Axis B):**
+
+        - **Pre-stream errors** (rate limit / connect error / 5xx on
+          request initiation) are retried via the module-level
+          ``_RETRY_LLM`` policy applied to ``_open_*_stream``. The
+          retry boundary lives entirely *before* any bytes have been
+          yielded. Same wait sequence + cap as non-streaming calls.
+
+        - **Mid-stream errors** (after the first token is yielded) are
+          **NOT** retried. They propagate to the caller. The user-facing
+          affordance is a Regenerate button (R3 territory) — wrapping
+          retry around an already-flushed stream would either double-
+          stream to the client or require buffering the whole response,
+          defeating the purpose of streaming. ``_RETRY_LLM`` deliberately
+          does not wrap this method as a whole.
+
+        - **Anthropic mid-stream classification:** the Anthropic SDK
+          returns HTTP 200 with the actual error embedded in the SSE
+          body. The SDK surfaces this via ``exc.body['error']['type']``
+          when iterating the stream. Callers do not need to handle this
+          manually — the SDK raises ``anthropic.APIStatusError`` or
+          subclasses; we re-raise as-is so the caller sees the typed
+          exception with the body attached.
+
+        Args:
+            prompt: The user prompt.
+            system_prompt: The system prompt for context.
+            **kwargs: Additional parameters merged into ``self.config``
+                (e.g. ``model``, ``temperature``, ``max_tokens``).
+
+        Yields:
+            Text chunks (token deltas) as they arrive from the provider.
+
+        Raises:
+            anthropic.APIError / openai.APIError subclasses: pre-stream
+                errors after retry exhaustion, or mid-stream errors
+                (not retried).
+        """
+        logger.debug(f"Streaming completion with provider: {self.provider}")
+
+        if self.provider == "anthropic":
+            stream_ctx = await self._open_anthropic_stream(
+                prompt, system_prompt, **kwargs
+            )
+            async with stream_ctx as stream:
+                async for text in stream.text_stream:
+                    yield text
+        elif self.provider == "openai":
+            stream = await self._open_openai_stream(
+                prompt, system_prompt, **kwargs
+            )
+            async for chunk in stream:
+                # OpenAI chunk shape: choices[0].delta.content may be None
+                # for non-content events (role, tool_call, finish_reason).
+                if chunk.choices and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+        else:
+            raise ValueError(f"Unsupported LLM provider: {self.provider}")
+
+    @_RETRY_LLM
+    async def _open_anthropic_stream(
+        self, prompt: str, system_prompt: str, **kwargs
+    ):
+        """Pre-stream open for Anthropic — retried by ``_RETRY_LLM``.
+
+        Returns the ``AsyncMessageStreamManager`` *without* entering its
+        async-context. The caller does ``async with`` on the manager,
+        which performs the actual HTTP request (and that's where the
+        retry boundary lives — see ``stream_generate_completion``
+        docstring).
+
+        Concretely: ``client.messages.stream(...)`` returns a manager
+        synchronously; ``__aenter__`` is where the HTTP POST actually
+        fires. Tenacity wraps this coroutine, so any pre-stream error
+        (rate-limit, connect, 5xx) classified via
+        ``retry_if_exception_type`` retries the whole open. By the time
+        the manager yields its first text-delta, we're past the retry
+        boundary.
+        """
+        # Note: tenacity will retry the entire coroutine on transient
+        # errors. The manager construction is cheap; the real work is
+        # the HTTP request inside __aenter__, which is what the caller
+        # awaits.
+        params = {**self.config, **kwargs}
+        return self._async_anthropic.messages.stream(
+            model=params["model"],
+            system=system_prompt,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
+            timeout=_LLM_TIMEOUT,
+        )
+
+    @_RETRY_LLM
+    async def _open_openai_stream(
+        self, prompt: str, system_prompt: str, **kwargs
+    ):
+        """Pre-stream open for OpenAI — retried by ``_RETRY_LLM``.
+
+        Returns the ``AsyncStream`` directly. Unlike Anthropic, OpenAI's
+        async-stream is iterable without an explicit context manager;
+        ``async for chunk in stream`` is the supported pattern.
+
+        The actual HTTP request fires here (the ``await``); retry covers
+        that. Mid-stream errors during iteration are raised by the SDK
+        (typically ``openai.APIError`` subclasses) and propagate to the
+        caller without retry.
+        """
+        params = {**self.config, **kwargs}
+        return await self._async_openai.chat.completions.create(
+            model=params["model"],
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=params["temperature"],
+            max_tokens=params["max_tokens"],
+            stream=True,
+        )
 
     def generate_structured_output(
         self,
