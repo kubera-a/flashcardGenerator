@@ -1,0 +1,344 @@
+"""RAG retrieve + generate orchestration (R2).
+
+Three public entry points:
+
+  - ``retrieve(query, paper_id, top_k, user_id)`` -> List[ChunkWithScore]
+      Embeds the query and runs flat-KNN over `chunk_embeddings`,
+      joined back to `chunks` for text + page refs. Filters by
+      `user_id` and (optional) `paper_id` post-MATCH (sqlite-vec's
+      vec0 module only supports `WHERE embedding MATCH ? AND k = ?`;
+      compound predicates have to land in the JOIN).
+
+  - ``generate_answer(query, retrieved, paper_id)`` -> RAGAnswer
+      Builds the citation-first prompt, calls
+      ``LLMInterface.generate_structured_output``, validates every
+      `citation.chunk_id` against the retrieved set, and returns the
+      validated RAGAnswer. On validation failure, raises
+      ``CitationHallucinationError`` — the route layer maps to 502.
+
+  - ``query(query, paper_id, top_k, user_id)`` -> RAGAnswer
+      Convenience orchestrator. Default `top_k=3` when `paper_id` is
+      set (Explain), `top_k=8` otherwise (Ask Library — non-streaming
+      surface used in R2 for symmetry; R3 streams it).
+
+Architectural contract:
+  - Service layer does not own HTTP semantics. The route raises
+    `HTTPException` based on the typed exceptions this module emits.
+  - Citation validation is a separate function so it can be unit-
+    tested without spinning up the full pipeline.
+  - The single LLMInterface client construction is lazy / per-call so
+    test patching at the call site works the same way it does for
+    `paper_service.EmbeddingInterface`.
+"""
+
+from __future__ import annotations
+
+import logging
+import struct
+
+from sqlalchemy import text as sql_text
+from sqlalchemy.orm import Session
+
+from backend.db.models import Chunk
+from backend.db.schemas import Citation, RAGAnswer, RAGChunkWithScore
+from backend.services.rag_prompts import build_rag_prompt
+from modules.embedding_interface import EmbeddingInterface
+from modules.llm_interface import LLMInterface
+
+logger = logging.getLogger(__name__)
+
+
+# Default `top_k` per the locked RAG-DECISIONS.md §1 latency table:
+#   - Explain (single paper) ranks 3 chunks
+#   - Ask Library (cross-library) ranks 8 chunks
+# Cap is enforced at the route layer; the service trusts the value it
+# receives.
+DEFAULT_TOP_K_SINGLE_PAPER = 3
+DEFAULT_TOP_K_CROSS_LIBRARY = 8
+
+
+class CitationHallucinationError(Exception):
+    """Raised when the LLM emits a `chunk_id` not in the retrieved set.
+
+    Server fail-fasts on miss per RAG-DECISIONS.md §2.3 — semantic
+    similarity check (is the cited chunk *actually relevant* to the
+    claim) is v1.5+. The route handler catches this and returns 502.
+
+    Attributes:
+        bad_chunk_ids: The `chunk_id`s the LLM emitted that weren't
+            in the retrieved set.
+        retrieved_ids: The set of legal `chunk_id`s the LLM was given.
+    """
+
+    def __init__(self, bad_chunk_ids: list[int], retrieved_ids: set[int]):
+        self.bad_chunk_ids = bad_chunk_ids
+        self.retrieved_ids = retrieved_ids
+        super().__init__(
+            f"LLM emitted citations with chunk_ids not in retrieved set: "
+            f"{bad_chunk_ids}; legal ids were {sorted(retrieved_ids)}"
+        )
+
+
+def _serialize_query_vector(vec: list[float]) -> bytes:
+    """Pack a 1-D float embedding as raw little-endian float32 bytes.
+
+    Mirrors `paper_service._serialize_vector`. Kept local so the two
+    services don't import each other's helpers — sqlite-vec's wire
+    format is a stable shared contract, not an internal detail.
+    """
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def retrieve(
+    db: Session,
+    query: str,
+    paper_id: int | None = None,
+    top_k: int = DEFAULT_TOP_K_SINGLE_PAPER,
+    user_id: int = 1,
+) -> list[RAGChunkWithScore]:
+    """Embed the query and run flat-KNN over `chunk_embeddings`.
+
+    The vec0 module only supports `WHERE embedding MATCH ? AND k = ?`
+    — see CRITIQUE-r0.md #12 + database.py docstring. Compound filter
+    predicates (`user_id`, `paper_id`) are applied *after* the MATCH
+    via a JOIN to the `chunks` table. We over-fetch from vec0 by a
+    safety factor when a `paper_id` filter is set, so post-join
+    filtering doesn't starve the top-k:
+
+      - No paper_id filter: fetch k from vec0, JOIN, return.
+      - With paper_id filter: fetch min(k * 20, 200) from vec0, then
+        filter on the join.
+
+    This is acceptable at v1 corpus scale (≤ 50K chunks). At larger
+    scales the over-fetch becomes O(N); the production-delta is to
+    move filter predicates into the chunks JOIN as a pre-filter, or
+    swap to an HNSW index that supports filtered KNN natively (R4
+    deferred work).
+
+    Args:
+        db: Active SQLAlchemy session bound to the engine with
+            `sqlite-vec` extension loaded.
+        query: Natural-language query.
+        paper_id: Optional — if set, restricts results to that paper.
+        top_k: Number of chunks to return. Capped to [1, 20] at the
+            route layer.
+        user_id: Multi-user owner filter; default 1 in v1.
+
+    Returns:
+        Top-k retrieved chunks, ranked by ascending distance (closer
+        first).
+    """
+    if not query.strip():
+        return []
+
+    # Embed the query — one row in the batch.
+    embed_client = EmbeddingInterface(provider="openai")
+    [query_vec] = embed_client.embed([query])
+    query_bytes = _serialize_query_vector(query_vec)
+
+    # Over-fetch when a paper_id filter is set so the post-JOIN
+    # filtering doesn't starve the top-k. The multiplier (20x) is a
+    # tunable; calibrate against the golden corpus if it changes.
+    knn_k = top_k * 20 if paper_id is not None else top_k
+    knn_k = min(knn_k, 200)
+
+    # vec0 + JOIN: pull the nearest knn_k chunk_ids from
+    # `chunk_embeddings`, JOIN to `chunks` for text + paper_id + pages,
+    # filter to the requesting user and (optional) paper_id, ORDER BY
+    # distance, LIMIT to the requested top_k.
+    rows = db.execute(
+        sql_text(
+            """
+            SELECT
+                ce.chunk_id,
+                ce.distance,
+                c.paper_id,
+                c.chunk_index,
+                c.text,
+                c.page_start,
+                c.page_end
+            FROM chunk_embeddings ce
+            JOIN chunks c ON c.id = ce.chunk_id
+            WHERE ce.embedding MATCH :qvec AND ce.k = :knn_k
+              AND c.user_id = :user_id
+              AND (:paper_id IS NULL OR c.paper_id = :paper_id)
+            ORDER BY ce.distance
+            LIMIT :top_k
+            """
+        ),
+        {
+            "qvec": query_bytes,
+            "knn_k": knn_k,
+            "user_id": user_id,
+            "paper_id": paper_id,
+            "top_k": top_k,
+        },
+    ).all()
+
+    return [
+        RAGChunkWithScore(
+            chunk_id=row.chunk_id,
+            paper_id=row.paper_id,
+            chunk_index=row.chunk_index,
+            text=row.text,
+            page_start=row.page_start,
+            page_end=row.page_end,
+            score=float(row.distance),
+        )
+        for row in rows
+    ]
+
+
+def validate_citations(
+    response: dict, retrieved_ids: set[int]
+) -> list[int]:
+    """Return the list of `chunk_id`s in `response` that weren't retrieved.
+
+    Pure function — no exceptions, no DB. Empty return list means the
+    response is well-grounded. Non-empty means at least one citation
+    was hallucinated.
+
+    The caller decides what to do with the result (raise, log,
+    repair). For v1, `query(...)` raises ``CitationHallucinationError``
+    on non-empty.
+
+    See the Foundation gate item in ROADMAP-RAG.md and
+    SURVEY-rag-citations.md §Axis B for why fail-fast is correct here
+    (vs. partial filtering).
+    """
+    if not isinstance(response, dict):
+        return []
+    citations = response.get("citations") or []
+    bad: list[int] = []
+    for citation in citations:
+        if not isinstance(citation, dict):
+            continue
+        cid = citation.get("chunk_id")
+        if not isinstance(cid, int):
+            # Non-int chunk_id is also a hallucination — coerce
+            # detection so the route layer surfaces a 502 rather than
+            # a 200 with bogus citations.
+            bad.append(cid if cid is not None else -1)
+            continue
+        if cid not in retrieved_ids:
+            bad.append(cid)
+    return bad
+
+
+def generate_answer(
+    query: str,
+    retrieved: list[RAGChunkWithScore],
+    paper_id: int | None,
+) -> RAGAnswer:
+    """Build the prompt, call the LLM, validate the response.
+
+    Raises ``CitationHallucinationError`` if the LLM emits a
+    `chunk_id` not in the retrieved set. Caller maps to HTTP 502.
+
+    Args:
+        query: User question.
+        retrieved: The chunks shown to the LLM. Must match what's in
+            the prompt — citation validation intersects against
+            `{c.chunk_id for c in retrieved}`.
+        paper_id: Single-paper scope marker (informational, passed
+            through to `build_rag_prompt` for future A3 routing).
+
+    Returns:
+        A validated `RAGAnswer`.
+    """
+    user_prompt, system_prompt, output_format = build_rag_prompt(
+        query, retrieved, paper_id
+    )
+
+    llm = LLMInterface()
+    response = llm.generate_structured_output(
+        prompt=user_prompt,
+        output_format=output_format,
+        system_prompt=system_prompt,
+    )
+
+    retrieved_ids = {c.chunk_id for c in retrieved}
+    bad = validate_citations(response, retrieved_ids)
+    if bad:
+        # Log so a future audit can pinpoint which prompt / model the
+        # hallucination happened on. Don't leak the prompt body — it
+        # may contain user content.
+        logger.warning(
+            "RAG citation hallucination: bad=%s retrieved=%s",
+            bad,
+            sorted(retrieved_ids),
+        )
+        raise CitationHallucinationError(bad, retrieved_ids)
+
+    # Build the typed response. Tolerate optional `paper_id` on a
+    # citation (model may omit it if it's redundant with the chunk_id
+    # join) by re-looking it up from the retrieved set.
+    retrieved_by_chunk = {c.chunk_id: c for c in retrieved}
+    citations: list[Citation] = []
+    for c in response.get("citations") or []:
+        cid = c["chunk_id"]
+        # We already passed validate_citations; cid is definitely an int
+        # and definitely in retrieved_by_chunk.
+        retrieved_chunk = retrieved_by_chunk[cid]
+        pid = c.get("paper_id")
+        if not isinstance(pid, int):
+            pid = retrieved_chunk.paper_id
+        page = c.get("page")
+        if not isinstance(page, int):
+            page = retrieved_chunk.page_start
+        citations.append(
+            Citation(
+                chunk_id=cid,
+                paper_id=pid,
+                page=page,
+                quote=str(c.get("quote", "")),
+            )
+        )
+
+    return RAGAnswer(
+        answer=str(response.get("answer", "")),
+        citations=citations,
+    )
+
+
+def query(
+    db: Session,
+    query_text: str,
+    paper_id: int | None = None,
+    top_k: int | None = None,
+    user_id: int = 1,
+) -> RAGAnswer:
+    """End-to-end orchestrator: retrieve + generate + validate.
+
+    Default `top_k` depends on the scope: 3 chunks for single-paper
+    Explain (per RAG-DECISIONS.md §1), 8 for cross-library Ask Library.
+
+    Args:
+        db: SQLAlchemy session.
+        query_text: User question.
+        paper_id: Optional single-paper scope. `None` = cross-library.
+        top_k: Override the default. Service trusts the value;
+            route layer caps to [1, 20].
+        user_id: Multi-user owner; default 1 in v1.
+
+    Returns:
+        A validated `RAGAnswer`.
+
+    Raises:
+        CitationHallucinationError: LLM emitted a `chunk_id` not in
+            the retrieved set. Route maps to HTTP 502.
+    """
+    resolved_top_k = top_k if top_k is not None else (
+        DEFAULT_TOP_K_SINGLE_PAPER
+        if paper_id is not None
+        else DEFAULT_TOP_K_CROSS_LIBRARY
+    )
+
+    retrieved = retrieve(
+        db,
+        query=query_text,
+        paper_id=paper_id,
+        top_k=resolved_top_k,
+        user_id=user_id,
+    )
+    return generate_answer(query_text, retrieved, paper_id)

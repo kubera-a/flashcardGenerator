@@ -423,3 +423,76 @@ class PaperBibUploadResponse(BaseModel):
     items: list[PaperResponse]
     total: int
     parse_warnings: list[str] = []
+
+
+# ---------- RAG schemas (R2) ----------
+#
+# Locked shape per RAG-DECISIONS.md §2.3:
+#   {answer: str, citations: [{chunk_id, paper_id, page, quote}, ...]}
+# Server validates every `citation.chunk_id` is in the retrieved set
+# before returning a 200 — see backend/services/rag_service.py.
+
+
+class RAGQueryRequest(BaseModel):
+    """Body for `POST /api/v1/rag/query`.
+
+    - `paper_id` constrains retrieval to a single paper (Explain).
+      `None` means cross-library (Ask Library; R2 is the non-streaming
+      surface — Ask Library streams in R3).
+    - `top_k` overrides the default (3 for single-paper, 8 for
+      cross-library). Capped to [1, 20] at the API boundary so a
+      runaway query doesn't blow the latency budget.
+    """
+
+    query: str
+    paper_id: int | None = None
+    top_k: int | None = None
+
+
+class Citation(BaseModel):
+    """One citation in a RAG answer.
+
+    Schema mirrors RAG-DECISIONS.md §2.3 exactly. `page` is nullable
+    because chunks ingested via R1 don't yet carry page boundaries
+    (segment_content is paragraph-bounded, not page-bounded — flagged
+    in v1.5 production-deltas).
+
+    `quote` is the model-emitted short verbatim passage that justifies
+    the citation; the UI renders it as a chip tooltip / passage-view
+    teaser. The full chunk text is fetched by the CitationPanel via
+    `paper_id` + `chunk_id`.
+    """
+
+    chunk_id: int
+    paper_id: int
+    page: int | None = None
+    quote: str
+
+
+class RAGAnswer(BaseModel):
+    """The body returned by `POST /api/v1/rag/query`."""
+
+    answer: str
+    citations: list[Citation]
+
+
+class RAGChunkWithScore(BaseModel):
+    """Internal: one retrieved chunk plus its KNN distance.
+
+    Used by `rag_service.retrieve(...)` -> [RAGChunkWithScore].
+    Exposed in the schemas module so the service layer + tests share
+    one type. Not in the public OpenAPI surface (lives in service
+    code, not on a router).
+
+    `score` is the raw `sqlite-vec` distance — lower is closer (cosine
+    or L2 depending on the index). Surface a normalised similarity in
+    a future cycle if the frontend needs it.
+    """
+
+    chunk_id: int
+    paper_id: int
+    chunk_index: int
+    text: str
+    page_start: int | None = None
+    page_end: int | None = None
+    score: float
