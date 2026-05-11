@@ -317,4 +317,32 @@ describe('LibraryPage', () => {
       await screen.findByText(/Imported 1 paper; 1 entry skipped/i),
     ).toBeInTheDocument();
   });
+
+  it('file-picker .bib upload also surfaces parse_warnings', async () => {
+    // CRITIQUE-r1-cycle2.md #C2-3 — Cycle 1's #2 fix wired warnings
+    // only on the textarea path. The file-picker path (papersApi.upload
+    // with a .bib File) dropped them silently. Cycle 2 hoisted the
+    // handler to both paths; this test enforces it.
+    vi.mocked(papersApi.list).mockResolvedValue(mockAxiosResponse(emptyList));
+    vi.mocked(papersApi.upload).mockResolvedValueOnce(
+      mockAxiosResponse({
+        items: [samplePapers[1]],
+        total: 1,
+        parse_warnings: ['Entry someBibKey has no title; skipped'],
+      }),
+    );
+
+    const { user, queryClient } = renderWithProvidersAndUser(<LibraryPage />);
+    lastQueryClient = queryClient;
+
+    const fileInput = screen.getByLabelText(/upload pdf or bib file/i) as HTMLInputElement;
+    const bibFile = new File(['@misc{x, author={a}}'], 'refs.bib', {
+      type: 'text/x-bibtex',
+    });
+    await user.upload(fileInput, bibFile);
+
+    expect(
+      await screen.findByText(/Imported 1 paper; 1 entry skipped/i),
+    ).toBeInTheDocument();
+  });
 });

@@ -213,14 +213,42 @@ export default function LibraryPage() {
     },
   });
 
+  // CRITIQUE-r1-cycle2.md #C2-3 (Cycle 2 fix): hoist the
+  // parse_warnings surfacing logic into a single helper so BOTH
+  // upload paths surface warnings — the textarea (papersApi.uploadBib)
+  // AND the file picker (papersApi.upload with a .bib file). Cycle 1's
+  // #2 fix only wired warnings on the textarea path; a user picking a
+  // .bib via the file input silently dropped warnings.
+  //
+  // The response shape is polymorphic: PaperResponse (PDF/JSON paths)
+  // OR PaperBibUploadResponse (.bib path). We probe for the bib-shape
+  // fields and only surface warnings when present.
+  const surfaceUploadResponse = (resp: { data: unknown }): void => {
+    const data = resp.data as {
+      items?: unknown[];
+      total?: number;
+      parse_warnings?: string[];
+    };
+    const warnings = data.parse_warnings ?? [];
+    if (warnings.length > 0) {
+      setError(
+        `Imported ${data.total ?? 0} paper${data.total === 1 ? '' : 's'}; ` +
+          `${warnings.length} entr${warnings.length === 1 ? 'y' : 'ies'} skipped: ` +
+          warnings.join('; '),
+      );
+    } else {
+      setError(null);
+    }
+  };
+
   const uploadMutation = useMutation({
     mutationFn: (file: File) => papersApi.upload(file),
-    onSuccess: () => {
+    onSuccess: (resp) => {
       queryClient.invalidateQueries({ queryKey: ['papers'] });
-      setError(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
+      surfaceUploadResponse(resp);
     },
     onError: (err: Error) => {
       setError(`Upload failed: ${err.message}`);
@@ -232,26 +260,7 @@ export default function LibraryPage() {
     onSuccess: (resp) => {
       queryClient.invalidateQueries({ queryKey: ['papers'] });
       setBibText('');
-      // CRITIQUE-r1.md #2/#6 (Cycle 1 fix): the backend now returns a
-      // PaperBibUploadResponse with `items`, `total`, `parse_warnings`.
-      // Surface warnings (e.g. "Entry foo has no title; skipped") so
-      // silent drops are visible to the user. Successful uploads with
-      // zero warnings clear any prior error.
-      const data = resp.data as {
-        items?: unknown[];
-        total?: number;
-        parse_warnings?: string[];
-      };
-      const warnings = data.parse_warnings ?? [];
-      if (warnings.length > 0) {
-        setError(
-          `Imported ${data.total ?? 0} paper${data.total === 1 ? '' : 's'}; ` +
-            `${warnings.length} entr${warnings.length === 1 ? 'y' : 'ies'} skipped: ` +
-            warnings.join('; '),
-        );
-      } else {
-        setError(null);
-      }
+      surfaceUploadResponse(resp);
     },
     onError: (err: Error) => {
       setError(`Bib upload failed: ${err.message}`);

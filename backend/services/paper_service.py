@@ -83,16 +83,23 @@ def _save_upload_file(file: UploadFile) -> Path:
 def _embed_and_store_chunks(db: Session, chunks: list[Chunk]) -> None:
     """Embed every chunk in one batch, store vectors, flip status.
 
-    On any exception — whether from the embedding API OR from the
-    `chunk_embeddings` INSERT loop — roll back partial vec0 inserts,
-    mark every chunk `'failed'`, and commit only that status flip.
-    The Paper row survives so the user can retry without re-uploading.
+    Two distinct failure modes, each with right-sized recovery
+    (see CRITIQUE-r1-cycle2.md #C2-1):
 
-    See CRITIQUE-r1.md #3 (Cycle 1): the earlier version wrapped only
-    `EmbeddingInterface(...)` + `embed(texts)` in the try-block, leaving
-    the INSERT loop unguarded. A storage-loop failure (mid-iteration
-    INSERT raising) left chunk 1 with a vec0 row but `status='pending'`
-    in the ORM cache, never committed — a real corruption window.
+    1. **Embed-API failure** (network, rate-limit, etc.): no INSERTs
+       have fired yet. Just mark all chunks `'failed'` and commit.
+       No rollback needed.
+
+    2. **Storage-loop failure** (mid-loop `INSERT INTO chunk_embeddings`
+       raising): partial vec0 rows may have been written. Roll back the
+       transaction to discard them, re-fetch chunks by PK (the rollback
+       expires the ORM objects), and mark them `'failed'`.
+
+    The Paper row survives either way so the user can retry without
+    re-uploading. See CRITIQUE-r1.md #3 (Cycle 1) for the initial fix
+    that consolidated the two paths into a single try-block; this Cycle 2
+    refinement splits them again because the embed-failure path was
+    paying for an unnecessary rollback + re-fetch.
 
     Caller is responsible for the transaction; we `db.commit()` after
     the status flip so partial failures don't leave the DB in an
@@ -103,12 +110,25 @@ def _embed_and_store_chunks(db: Session, chunks: list[Chunk]) -> None:
 
     chunk_ids = [c.id for c in chunks]
     texts_to_embed = [c.text for c in chunks]
+
+    # --- Stage 1: embed API call (no INSERTs yet) ---
     try:
         embed_client = EmbeddingInterface(provider="openai")
         vectors = embed_client.embed(texts_to_embed)
-        # Persist vectors INSIDE the try/except so a mid-loop INSERT
-        # failure routes through the same graceful-degradation path.
-        # sqlite-vec is a virtual table — we use raw `INSERT INTO
+    except Exception as exc:  # noqa: BLE001 — graceful degradation, log + mark failed
+        logger.exception(
+            "Embedding API failed for %d chunks; marking 'failed'. err=%s",
+            len(chunks),
+            exc,
+        )
+        for c in chunks:
+            c.embedding_status = "failed"
+        db.commit()
+        return
+
+    # --- Stage 2: persist vectors + flip status (potential mid-loop failure) ---
+    try:
+        # sqlite-vec is a virtual table — raw `INSERT INTO
         # chunk_embeddings(...)` via the SQLAlchemy connection; the
         # model isn't ORM-mapped.
         for chunk, vec in zip(chunks, vectors, strict=True):
@@ -120,27 +140,30 @@ def _embed_and_store_chunks(db: Session, chunks: list[Chunk]) -> None:
                 {"cid": chunk.id, "e": _serialize_vector(vec)},
             )
             chunk.embedding_status = "ready"
+        db.commit()
     except Exception as exc:  # noqa: BLE001 — graceful degradation, log + mark failed
         logger.exception(
-            "Embedding/storage failed for %d chunks; marking them 'failed'. err=%s",
+            "Storage failed mid-loop for %d chunks; rolling back + marking 'failed'. err=%s",
             len(chunks),
             exc,
         )
-        # Roll back any partial vec0 inserts + ORM dirty state from
-        # before the exception. `db.rollback()` expires the chunk
-        # objects, so we re-fetch them by primary key and mark them
-        # `failed` cleanly. This guarantees the final DB state is
-        # internally consistent: zero chunk_embeddings rows + every
-        # chunk at status='failed'.
+        # Roll back partial vec0 inserts + ORM dirty status flips.
+        # `db.rollback()` expires the chunk objects in the session;
+        # we re-fetch them by primary key to mark them `failed`.
         db.rollback()
         for cid in chunk_ids:
             persisted = db.get(Chunk, cid)
-            if persisted is not None:
-                persisted.embedding_status = "failed"
+            if persisted is None:
+                # See CRITIQUE-r1-cycle2.md #C2-6: chunk vanished
+                # between rollback and re-fetch (concurrent delete in
+                # v1.5+). Log so an operator audit can recover context.
+                logger.warning(
+                    "Chunk %d vanished between rollback and re-fetch; ignoring.",
+                    cid,
+                )
+                continue
+            persisted.embedding_status = "failed"
         db.commit()
-        return
-
-    db.commit()
 
 
 def _embedding_model_version() -> str:
@@ -260,8 +283,12 @@ def create_paper_from_bib(
     """
     warnings: list[str] = []
     try:
+        # `common_strings=True` mutates a class-level dict on first
+        # construction — safe in v1 because we only ever use one parser
+        # configuration. The earlier `ignore_nonstandard_types = False`
+        # was the implicit default and a no-op; removed per
+        # CRITIQUE-r1-cycle2.md #C2-4.
         parser = bibtexparser.bparser.BibTexParser(common_strings=True)
-        parser.ignore_nonstandard_types = False
         db_bib = bibtexparser.loads(bib_text, parser=parser)
     except Exception as exc:  # noqa: BLE001 — surface parse errors as warnings
         warnings.append(f"BibTeX parse failed: {exc}")
@@ -273,9 +300,13 @@ def create_paper_from_bib(
         # legitimately-blank title falls through to the skip branch.
         title = entry.get("title", "").strip("{}").strip()
         if not title:
-            warnings.append(
-                f"Entry {entry.get('ID', '?')} has no title; skipped"
-            )
+            # Defensive: bib IDs are user-supplied. Truncate + use `!r`
+            # so any future change to ErrorBanner's rendering (e.g.
+            # dangerouslySetInnerHTML) doesn't open an XSS path via
+            # crafted bib IDs. React JSX auto-escape covers v1 anyway;
+            # this is defense in depth. See CRITIQUE-r1-cycle2.md #C2-9.
+            safe_id = (entry.get("ID") or "?")[:64]
+            warnings.append(f"Entry {safe_id!r} has no title; skipped")
             continue
 
         authors = entry.get("author")

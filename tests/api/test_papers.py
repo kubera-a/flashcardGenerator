@@ -106,6 +106,14 @@ def test_upload_pdf_creates_paper_chunks_and_embeddings(
     resp = client.post("/api/v1/papers/", files=_multipart_pdf("attn.pdf"))
     assert resp.status_code == 200, resp.text
     payload = resp.json()
+    # CRITIQUE-r1-cycle2.md #C2-7: with the Cycle 1 polymorphic
+    # response_model `PaperResponse | PaperBibUploadResponse`, the PDF
+    # path MUST surface as singular PaperResponse — not the bib-shape
+    # envelope. If union discrimination ever flips, these top-level
+    # keys disappear (they'd live under `items[0]` instead), and the
+    # downstream `payload["source"]` would KeyError.
+    assert "items" not in payload, f"PDF response should be singular: {payload}"
+    assert "parse_warnings" not in payload
     assert payload["source"] == "upload"
     assert payload["title"]  # title derived from filename if no PDF meta
     assert payload["chunks_count"] >= 1

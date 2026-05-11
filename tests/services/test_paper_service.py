@@ -255,3 +255,71 @@ def test_embed_empty_list_is_noop(db_session, monkeypatch):
     )
     paper_service._embed_and_store_chunks(db_session, [])
     fake_cls.assert_not_called()
+
+
+def test_storage_loop_failure_rolls_back_and_marks_failed(
+    db_session, monkeypatch, tmp_paper
+):
+    """If `INSERT INTO chunk_embeddings` raises mid-loop, the partial
+    inserts roll back and every chunk ends up at status='failed'.
+
+    Targets the Cycle 2 catch in CRITIQUE-r1-cycle2.md #C2-1: the
+    Cycle 1 fix to #3 added a rollback-then-refetch recovery path,
+    but there was no test exercising it. This test wires that path
+    end-to-end by:
+      1. Letting the embed call succeed (returns 3 vectors).
+      2. Making the THIRD `INSERT INTO chunk_embeddings` raise.
+      3. Asserting (a) no exception propagates, (b) zero
+         chunk_embeddings rows remain (rollback worked), (c) every
+         chunk is at status='failed'.
+    """
+    paper = tmp_paper(n_chunks=3)
+    chunks = list(paper.chunks)
+
+    fake = MagicMock()
+    fake.embed.return_value = [[0.1] * 1536, [0.2] * 1536, [0.3] * 1536]
+    monkeypatch.setattr(
+        "backend.services.paper_service.EmbeddingInterface",
+        lambda **_kwargs: fake,
+    )
+
+    # Wrap `db.execute` to fail on the 3rd call to chunk_embeddings
+    # insert. We can't just patch `session.execute` directly because
+    # SQLAlchemy uses it for many things; instead, count chunk-embedding
+    # INSERT calls and raise on N==3.
+    original_execute = db_session.execute
+    call_state = {"n_inserts": 0}
+
+    def failing_execute(stmt, *args, **kwargs):
+        # Detect chunk_embeddings inserts via the compiled SQL text.
+        stmt_str = str(stmt)
+        if "chunk_embeddings" in stmt_str and "INSERT" in stmt_str.upper():
+            call_state["n_inserts"] += 1
+            if call_state["n_inserts"] >= 3:
+                raise RuntimeError(
+                    "simulated storage failure on 3rd chunk_embeddings INSERT"
+                )
+        return original_execute(stmt, *args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", failing_execute)
+
+    # No exception should propagate.
+    paper_service._embed_and_store_chunks(db_session, chunks)
+
+    # After rollback + re-fetch, every chunk is at status='failed'.
+    # Restore the real execute so we can query freely.
+    monkeypatch.setattr(db_session, "execute", original_execute)
+    for c in chunks:
+        db_session.refresh(c)
+        assert (
+            c.embedding_status == "failed"
+        ), f"chunk {c.id} stuck at status={c.embedding_status!r}"
+
+    # Partial chunk_embeddings inserts rolled back — zero rows remain
+    # for any of these chunk IDs.
+    chunk_ids = [c.id for c in chunks]
+    placeholders = ",".join(str(i) for i in chunk_ids)
+    n_emb = db_session.execute(
+        text(f"SELECT count(*) FROM chunk_embeddings WHERE chunk_id IN ({placeholders})")
+    ).scalar()
+    assert n_emb == 0, f"expected rollback to discard all inserts, got {n_emb}"
