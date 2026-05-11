@@ -64,17 +64,28 @@ export function ExplainPanel({
     }
   }, []);
 
-  const runFallbackJsonQuery = useCallback(async () => {
-    // R2 JSON endpoint is the safe degradation when SSE can't open.
-    const resp = await ragApi.query({
-      query: queryText,
-      paper_id: paperId,
-      top_k: 3,
-    });
-    const ans = resp.data as RAGAnswer;
-    setAnswerText(ans.answer);
-    setCitations(ans.citations);
-  }, [paperId, queryText]);
+  const runFallbackJsonQuery = useCallback(
+    async (isActive: () => boolean) => {
+      // R2 JSON endpoint is the safe degradation when SSE can't open.
+      //
+      // CRITIQUE-r3-cycle2.md #1 — the JSON request can take 200-2000ms.
+      // If a Regenerate fires while the fallback is in flight, the
+      // old fallback's `setAnswerText` / `setCitations` would overwrite
+      // the new stream's progressive state. Guard both the request
+      // result and the state mutations against staleness via the
+      // same `isActive()` closure the caller threads in.
+      const resp = await ragApi.query({
+        query: queryText,
+        paper_id: paperId,
+        top_k: 3,
+      });
+      if (!isActive()) return;
+      const ans = resp.data as RAGAnswer;
+      setAnswerText(ans.answer);
+      setCitations(ans.citations);
+    },
+    [paperId, queryText],
+  );
 
   const runStream = useCallback(async () => {
     cancelInFlight();
@@ -136,7 +147,10 @@ export function ExplainPanel({
       }
       const isFatal = err instanceof FatalStreamError;
       try {
-        await runFallbackJsonQuery();
+        // CRITIQUE-r3-cycle2.md #1 — thread `isActive` through so the
+        // fallback can drop state mutations if a Regenerate takes over
+        // mid-flight.
+        await runFallbackJsonQuery(isActive);
       } catch (jsonErr) {
         // Both paths failed — surface the JSON error (it carries the
         // structured `detail` from FastAPI). The FatalStreamError is

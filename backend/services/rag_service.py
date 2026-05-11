@@ -434,9 +434,21 @@ def _classify_anthropic_error(exc: Exception) -> str:
     `exc.body['error']['type']`. The status code is wrong; the body
     type is right. Read the body.
 
+    CRITIQUE-r3-cycle2.md #4 — defensively gate on `status_code == 200`
+    at the function boundary. The current sole caller (`query_stream`)
+    already pre-gates, but a future caller (logging utility, different
+    endpoint) that forgets to pre-gate would otherwise re-introduce
+    the Cycle-1 bug of misclassifying real 429s/500s as `"api_error"`.
+    For non-200 status codes, fall through to the typed class name.
+
     Defensive: returns `"api_error"` when the body has no usable type,
     so the caller never crashes on a malformed exception envelope.
     """
+    # If this isn't a 200-tunneled mid-stream error, the body is
+    # irrelevant — the typed exception class is the real signal.
+    status_code = getattr(exc, "status_code", None)
+    if status_code is not None and status_code != 200:
+        return type(exc).__name__
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
         err = body.get("error")
