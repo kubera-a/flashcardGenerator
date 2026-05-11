@@ -413,3 +413,145 @@ def make_card(db_session):
         return c
 
     return _make
+
+
+# ---------- R0 / RAG-v1 fixtures ----------
+#
+# Land alongside the M1-M7 fixtures. Per `RAG-DECISIONS.md` §7:
+#   - `mock_embedding_response`: patches EmbeddingInterface.embed(...)
+#     to return deterministic vectors (hash-derived from the input text).
+#   - `mock_anthropic_stream`: async generator yielding pre-canned text
+#     chunks for streaming tests.
+#   - `tmp_paper`: creates a Paper + chunks in the test DB (no real
+#     embeddings — R1 ingestion-on-upload writes those).
+
+
+@pytest.fixture
+def mock_embedding_response(monkeypatch):
+    """Patch `EmbeddingInterface.embed` to return deterministic 1536-dim vectors.
+
+    Each input text gets a stable hash-derived vector: floats live in
+    [-1.0, 1.0), and two identical texts produce identical vectors
+    (so dedupe tests stay stable). No SDK is constructed; no API call
+    is made.
+
+    Returns the spy `MagicMock` so tests can assert call counts or
+    inspect args.
+    """
+    import hashlib
+
+    spy = MagicMock()
+
+    def _deterministic_embed(texts: list[str]) -> list[list[float]]:
+        # Stable per-text vector. Uses sha256 expanded with index so we
+        # cover the full 1536 dims without collisions across texts.
+        out: list[list[float]] = []
+        for t in texts:
+            seed = int(hashlib.sha256(t.encode("utf-8")).hexdigest(), 16)
+            vec = []
+            for i in range(1536):
+                # Pick a different byte-window of the hash per dim
+                # (rotate by `i`), normalise to [-1.0, 1.0).
+                v = ((seed >> (i % 200)) & 0xFFFF) / 0xFFFF * 2.0 - 1.0
+                vec.append(v)
+            out.append(vec)
+        return out
+
+    spy.side_effect = _deterministic_embed
+    monkeypatch.setattr(
+        "modules.embedding_interface.EmbeddingInterface.embed", spy
+    )
+    return spy
+
+
+@pytest.fixture
+def mock_anthropic_stream():
+    """Return an async-context-manager factory yielding pre-canned text chunks.
+
+    Tests that exercise streaming consume the factory's output as if it
+    were `AsyncMessageStream` — i.e. `async with stream_ctx as s:
+    async for t in s.text_stream: ...`.
+
+    Usage:
+        async def test_x(mock_anthropic_stream):
+            stream_ctx = mock_anthropic_stream(["hello", " ", "world"])
+            chunks = []
+            async with stream_ctx as s:
+                async for t in s.text_stream:
+                    chunks.append(t)
+            assert chunks == ["hello", " ", "world"]
+    """
+
+    class _FakeStream:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        @property
+        def text_stream(self):
+            async def gen():
+                for c in self._chunks:
+                    yield c
+
+            return gen()
+
+    def _factory(chunks: list[str]):
+        return _FakeStream(chunks)
+
+    return _factory
+
+
+@pytest.fixture
+def tmp_paper(db_session):
+    """Create a Paper + N chunks in the test DB (no embeddings).
+
+    R0 only ships the schema, not the ingestion path. This fixture is
+    the unit-test on-ramp for retrieval / paper-detail / explain tests
+    in R1-R2-R3: it gives you a Paper row with some Chunks attached
+    you can query against. Embeddings are NOT written — tests that need
+    embeddings layer them via `mock_embedding_response` or write
+    fixture vectors directly into `chunk_embeddings` via raw SQL.
+
+    Returns the Paper instance. Chunks are accessible via
+    `paper.chunks` (relationship). Defaults: 3 chunks, all
+    `embedding_status='pending'`. Pass `n_chunks=...` or `**overrides`
+    to customise.
+    """
+    from backend.db.models import Chunk, Paper
+
+    def _make(n_chunks: int = 3, **overrides):
+        defaults = {
+            "title": "Attention Is All You Need",
+            "authors": "Vaswani et al.",
+            "year": 2017,
+            "source": "upload",
+            "file_path": "/tmp/attn.pdf",
+        }
+        defaults.update(overrides)
+        paper = Paper(**defaults)
+        db_session.add(paper)
+        db_session.commit()
+        db_session.refresh(paper)
+
+        for i in range(n_chunks):
+            chunk = Chunk(
+                paper_id=paper.id,
+                chunk_index=i,
+                text=f"chunk-{i} text for {defaults['title']}",
+                page_start=i + 1,
+                page_end=i + 1,
+                token_count=50,
+                embedding_model_version="text-embedding-3-small",
+                embedding_status="pending",
+            )
+            db_session.add(chunk)
+        db_session.commit()
+        db_session.refresh(paper)
+        return paper
+
+    return _make
