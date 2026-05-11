@@ -29,8 +29,9 @@ from collections.abc import Generator
 from unittest.mock import MagicMock
 
 import pytest
+import sqlite_vec
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 # ---------- Database fixtures ----------
@@ -64,7 +65,47 @@ def db_engine():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    # Load sqlite-vec so tests that exercise the new RAG schema can use
+    # the vec0 virtual table. Mirrors the engine-level listener attached
+    # in backend/db/database.py (kept inline here so a future test-only
+    # engine swap doesn't silently drop the extension).
+    event.listen(engine, "connect", _load_sqlite_vec_on_test_engine)
     Base.metadata.create_all(bind=engine)
+    yield engine
+    engine.dispose()
+
+
+def _load_sqlite_vec_on_test_engine(dbapi_conn, _connection_record) -> None:
+    """Mirror of `backend.db.database._load_sqlite_vec_extension` for test engines."""
+    dbapi_conn.enable_load_extension(True)
+    sqlite_vec.load(dbapi_conn)
+    dbapi_conn.enable_load_extension(False)
+
+
+# ---------- sqlite-vec engine (session-scoped) ----------
+
+
+@pytest.fixture(scope="session")
+def sqlite_vec_engine():
+    """Session-scoped in-memory engine with sqlite-vec extension loaded.
+
+    Used by retrieval-layer tests that don't need the full ORM schema —
+    they create their own `vec0` virtual tables and assert on KNN
+    results. Session scope avoids paying the extension-load cost on
+    every retrieval test.
+
+    Per `RAG-DECISIONS.md` §7, this is one of the three R0 fixture
+    extensions (alongside `mock_embedding_response` and
+    `mock_anthropic_stream`).
+    """
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    event.listen(engine, "connect", _load_sqlite_vec_on_test_engine)
     yield engine
     engine.dispose()
 

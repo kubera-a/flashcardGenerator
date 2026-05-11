@@ -3,7 +3,8 @@
 import logging
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, text
+import sqlite_vec
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import DATA_DIR
@@ -12,6 +13,30 @@ logger = logging.getLogger(__name__)
 
 # Database path
 DATABASE_URL = f"sqlite:///{DATA_DIR / 'flashcards.db'}"
+
+
+def _load_sqlite_vec_extension(dbapi_conn, _connection_record) -> None:
+    """SQLAlchemy `connect` listener — load `sqlite-vec` on every new connection.
+
+    Why a connect-listener and not an `init_db`-level one-shot:
+
+    SQLite extensions are loaded **per connection**, not per database. SQLAlchemy's
+    `QueuePool` keeps a pool of connections and reuses them; new connections can be
+    created at any time as the pool grows. Running `SELECT load_extension(...)` once
+    at `init_db()` only loads the extension on whichever connection happened to be
+    checked out — every subsequent fresh connection from the pool would not have
+    it. The connect-listener fires on every new physical connection, which is the
+    only correct place for this.
+
+    `sqlite_vec.loadable_path()` resolves the platform-specific extension binary
+    (the `sqlite-vec` Python package ships pre-built artifacts for Linux/macOS/
+    Windows). We toggle `enable_load_extension(False)` after loading to revert to
+    the default-secure posture — only the connect listener needs the privilege.
+    """
+    dbapi_conn.enable_load_extension(True)
+    sqlite_vec.load(dbapi_conn)
+    dbapi_conn.enable_load_extension(False)
+
 
 # Create engine
 engine = create_engine(
@@ -22,6 +47,12 @@ engine = create_engine(
     },
     echo=False,
 )
+
+# Attach the sqlite-vec extension loader to every new connection on this engine.
+# Must be attached *after* the engine is created (the event API takes an engine
+# or a class — we use the engine instance so test-time engines created via
+# `create_engine` separately do not pick this up).
+event.listen(engine, "connect", _load_sqlite_vec_extension)
 
 # Session factory
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
