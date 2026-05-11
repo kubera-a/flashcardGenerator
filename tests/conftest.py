@@ -75,6 +75,30 @@ def db_engine():
     # See CRITIQUE-r0.md finding #1.
     event.listen(engine, "connect", _enable_sqlite_fks_on_test_engine)
     Base.metadata.create_all(bind=engine)
+    # R1 ingestion tests need the `chunk_embeddings` vec0 virtual table
+    # + the cascade trigger present (mirrors what `init_db()` does in
+    # production). The trigger is what cleans up vec0 rows when a
+    # `chunks` row is cascade-deleted via FK — without it, delete-cascade
+    # tests pass on the chunks rows but leak chunk_embeddings rows.
+    from sqlalchemy import text as _text
+    with engine.connect() as conn:
+        conn.execute(
+            _text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings "
+                "USING vec0(chunk_id INTEGER PRIMARY KEY, embedding float[1536])"
+            )
+        )
+        conn.execute(
+            _text(
+                "CREATE TRIGGER IF NOT EXISTS trg_chunks_delete_embeddings "
+                "AFTER DELETE ON chunks "
+                "FOR EACH ROW "
+                "BEGIN "
+                "    DELETE FROM chunk_embeddings WHERE chunk_id = OLD.id; "
+                "END"
+            )
+        )
+        conn.commit()
     yield engine
     engine.dispose()
 

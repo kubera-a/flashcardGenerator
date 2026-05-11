@@ -31,6 +31,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from backend.db.database import get_db
@@ -139,7 +140,15 @@ async def create_paper(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}")
 
-    meta = PaperCreate.model_validate(body)
+    try:
+        meta = PaperCreate.model_validate(body)
+    except ValidationError as exc:
+        # Map Pydantic's ValidationError to a 422 response so the
+        # OpenAPI semantics match the rest of FastAPI's body-validated
+        # routes. The default behaviour without this catch is a 500
+        # because the validation happens inside the route body.
+        raise HTTPException(status_code=422, detail=exc.errors())
+
     paper = paper_service.create_paper_from_metadata(db, meta.model_dump())
     return _paper_to_response(db, paper)
 
