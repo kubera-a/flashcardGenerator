@@ -56,6 +56,20 @@ logger = logging.getLogger(__name__)
 DEFAULT_TOP_K_SINGLE_PAPER = 3
 DEFAULT_TOP_K_CROSS_LIBRARY = 8
 
+# Over-fetch multiplier for the paper_id-filter case (CRITIQUE-r2.md #8).
+# The vec0 module returns the nearest `knn_k` chunks across the WHOLE
+# corpus regardless of any post-JOIN predicate, so when a `paper_id`
+# filter is set we pull more than `top_k` from vec0 to be confident at
+# least `top_k` belong to the requested paper. 20x is a defensive
+# over-fetch that handles the case where the requested paper's nearest
+# chunks rank 20× deeper than the global top in distance space. Capped
+# at `PAPER_ID_OVERFETCH_MAX` so the pre-filter scan stays bounded even
+# at the max allowed `top_k`. Calibrate via the golden-corpus
+# `test_paper_id_overfetch_pulls_enough_chunks` test if the multiplier
+# changes.
+PAPER_ID_OVERFETCH_MULTIPLIER = 20
+PAPER_ID_OVERFETCH_MAX = 200
+
 
 class CitationHallucinationError(Exception):
     """Raised when the LLM emits a `chunk_id` not in the retrieved set.
@@ -100,14 +114,21 @@ def retrieve(
 
     The vec0 module only supports `WHERE embedding MATCH ? AND k = ?`
     — see CRITIQUE-r0.md #12 + database.py docstring. Compound filter
-    predicates (`user_id`, `paper_id`) are applied *after* the MATCH
-    via a JOIN to the `chunks` table. We over-fetch from vec0 by a
-    safety factor when a `paper_id` filter is set, so post-join
-    filtering doesn't starve the top-k:
+    predicates (`user_id`, `paper_id`, `embedding_status`) are applied
+    *after* the MATCH via a JOIN to the `chunks` table. We over-fetch
+    from vec0 by a safety factor when a `paper_id` filter is set, so
+    post-join filtering doesn't starve the top-k:
 
       - No paper_id filter: fetch k from vec0, JOIN, return.
-      - With paper_id filter: fetch min(k * 20, 200) from vec0, then
-        filter on the join.
+      - With paper_id filter: fetch
+        ``min(k * PAPER_ID_OVERFETCH_MULTIPLIER, PAPER_ID_OVERFETCH_MAX)``
+        from vec0, then filter on the join.
+
+    The JOIN also enforces `embedding_status='ready'` (CRITIQUE-r2.md
+    #1). The vec0 table can contain rows whose `chunks.embedding_status`
+    is `pending` or `failed` (e.g., a mid-flight transaction or
+    backfill); the JOIN-side predicate makes "retrieve never returns a
+    non-ready chunk" a true invariant rather than an implicit one.
 
     This is acceptable at v1 corpus scale (≤ 50K chunks). At larger
     scales the over-fetch becomes O(N); the production-delta is to
@@ -126,7 +147,8 @@ def retrieve(
 
     Returns:
         Top-k retrieved chunks, ranked by ascending distance (closer
-        first).
+        first). Chunks with `embedding_status` other than `'ready'`
+        are excluded.
     """
     if not query.strip():
         return []
@@ -137,15 +159,19 @@ def retrieve(
     query_bytes = _serialize_query_vector(query_vec)
 
     # Over-fetch when a paper_id filter is set so the post-JOIN
-    # filtering doesn't starve the top-k. The multiplier (20x) is a
-    # tunable; calibrate against the golden corpus if it changes.
-    knn_k = top_k * 20 if paper_id is not None else top_k
-    knn_k = min(knn_k, 200)
+    # filtering doesn't starve the top-k. The multiplier is module-
+    # level (PAPER_ID_OVERFETCH_MULTIPLIER) and calibrated against
+    # the golden-corpus over-fetch guardrail test.
+    knn_k = (
+        top_k * PAPER_ID_OVERFETCH_MULTIPLIER if paper_id is not None else top_k
+    )
+    knn_k = min(knn_k, PAPER_ID_OVERFETCH_MAX)
 
     # vec0 + JOIN: pull the nearest knn_k chunk_ids from
     # `chunk_embeddings`, JOIN to `chunks` for text + paper_id + pages,
-    # filter to the requesting user and (optional) paper_id, ORDER BY
-    # distance, LIMIT to the requested top_k.
+    # filter to the requesting user, ready-embeddings only, and
+    # (optional) paper_id, ORDER BY distance, LIMIT to the requested
+    # top_k.
     rows = db.execute(
         sql_text(
             """
@@ -161,6 +187,7 @@ def retrieve(
             JOIN chunks c ON c.id = ce.chunk_id
             WHERE ce.embedding MATCH :qvec AND ce.k = :knn_k
               AND c.user_id = :user_id
+              AND c.embedding_status = 'ready'
               AND (:paper_id IS NULL OR c.paper_id = :paper_id)
             ORDER BY ce.distance
             LIMIT :top_k

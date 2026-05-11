@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { ragApi } from '../../api/client';
 import type { RAGAnswer, RAGCitation } from '../../types';
@@ -163,9 +163,52 @@ interface CitationPanelProps {
 // this into a richer passage-view that pulls the full chunk text
 // (currently we only have the short `quote` the LLM emitted; that
 // keeps the chip click instantaneous, no extra API call).
+//
+// CRITIQUE-r2.md #4 — wired Escape-key and outside-click dismissal in
+// addition to the explicit close button. The role="dialog" element is
+// non-modal (the rest of the page stays interactive), so we follow
+// the WAI-ARIA APG non-modal-dialog pattern: Escape closes, clicks
+// outside the dialog close, focus moves to the close button on open.
 function CitationPanel({ citation, onClose }: CitationPanelProps) {
+  const panelRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  // Escape-key dismissal. Effect cleanup removes the listener so we
+  // don't leak across CitationPanel mounts when the user opens chips
+  // in quick succession.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  // Outside-click dismissal. Uses `mousedown` (not `click`) so the
+  // panel closes before any click target outside it fires — feels
+  // snappier and avoids racing with citation-chip re-renders.
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      const node = panelRef.current;
+      if (!node) return;
+      if (e.target instanceof Node && !node.contains(e.target)) {
+        onClose();
+      }
+    };
+    document.addEventListener('mousedown', onClick);
+    return () => document.removeEventListener('mousedown', onClick);
+  }, [onClose]);
+
+  // Focus the close button on open so keyboard users have a clear
+  // initial focus target and can hit Enter to dismiss without
+  // reaching for Escape.
+  useEffect(() => {
+    closeBtnRef.current?.focus();
+  }, []);
+
   return (
     <aside
+      ref={panelRef}
       className="citation-panel"
       role="dialog"
       aria-label="Citation details"
@@ -178,6 +221,7 @@ function CitationPanel({ citation, onClose }: CitationPanelProps) {
             : ''}
         </span>
         <button
+          ref={closeBtnRef}
           type="button"
           className="citation-panel__close"
           onClick={onClose}

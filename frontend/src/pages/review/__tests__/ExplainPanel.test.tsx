@@ -159,4 +159,33 @@ describe('ExplainPanel', () => {
     const chip = await screen.findByRole('button', { name: /^\[c\.99\]$/ });
     expect(chip).toBeInTheDocument();
   });
+
+  // CRITIQUE-r2.md #4 — Escape dismisses the CitationPanel.
+  it('dismisses the citation side panel on Escape key', async () => {
+    vi.mocked(ragApi.query).mockResolvedValueOnce(
+      mockAxiosResponse({
+        answer: 'See chunk 7.',
+        citations: [
+          { chunk_id: 7, paper_id: 42, page: 4, quote: 'verbatim quote text' },
+        ],
+      }),
+    );
+
+    const { user } = renderWithProvidersAndUser(
+      <ExplainPanel cardId={1} cardFront="Q" cardBack="A" paperId={42} />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /^explain$/i }));
+    const chip = await screen.findByRole('button', { name: /^\[p\.4\]$/ });
+    await user.click(chip);
+    expect(
+      await screen.findByRole('dialog', { name: /citation details/i }),
+    ).toBeInTheDocument();
+
+    // Escape closes the panel.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /citation details/i }),
+    ).not.toBeInTheDocument();
+  });
 });

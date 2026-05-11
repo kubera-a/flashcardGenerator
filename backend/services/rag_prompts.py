@@ -51,7 +51,16 @@ RAG_SYSTEM_PROMPT = (
     "(integer), `paper_id` (integer), `page` (integer or null), and "
     "`quote` (a short verbatim string from that chunk that supports "
     "the claim — 15-40 words).\n\n"
-    "Cite only chunk_ids that appear in the Passages list. Never "
+    "IMPORTANT — citation identifier rules (CRITIQUE-r2.md #2):\n"
+    "  - Cite ONLY by the `chunk_id` integer shown in parentheses next "
+    "to each passage, e.g. `(chunk_id=42, paper_id=7, page=4)`.\n"
+    "  - NEVER cite by the bracketed passage index, e.g. `[1]`, `[2]`. "
+    "The bracketed index is a reading aid for your prose only — it is "
+    "NOT a valid `chunk_id` value.\n"
+    "  - Example: if passage `[1] (chunk_id=42, paper_id=7, page=4)` "
+    "supports your claim, emit `{\"chunk_id\": 42, ...}`, never "
+    "`{\"chunk_id\": 1, ...}`.\n"
+    "  - Cite only chunk_ids that appear in the Passages list. Never "
     "invent chunk_ids."
 )
 

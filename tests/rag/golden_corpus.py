@@ -278,4 +278,46 @@ GOLDEN_QUERIES: list[dict] = [
         "query": "What subword tokenization scheme does BERT use?",
         "expected_chunk_id": 7,
     },
+    # ---- Adversarial queries (CRITIQUE-r2.md #5) ----
+    #
+    # The 5 queries above share ≥ 2 distinctive keywords with their
+    # expected chunk; the keyword-basis embedding aces them trivially.
+    # These 3 are deliberately harder so the recall@3 bar in
+    # `test_retrieval_golden.py` defends a retrieval-quality lower
+    # bound rather than "wiring works":
+    #
+    #   - distractor: target keyword overlaps with multiple chunks
+    #   - intra-paper ambiguous: target is one of two same-paper
+    #     candidates, distinguished by a specific phrase
+    #   - paraphrase: zero literal keyword overlap with target
+    #
+    # The recall bar was held at 70% because the keyword-basis
+    # embedder still gets the distractor and intra-paper cases via
+    # token overlap on the *distinctive* keywords ("training stability",
+    # "residual" / "flattened", "linear projection"). The paraphrase
+    # is expected to MISS under the keyword stub; when real OpenAI
+    # embeddings replace the stub, recalibrate the bar upward.
+    {
+        # Distractor case — chunk 4 is the only one that discusses
+        # training stability via residual + Pre-LN. Other chunks
+        # mention "transformer" but not these distinctive terms.
+        "query": "Which architectural choice improves training stability with residual connections?",
+        "expected_chunk_id": 4,
+    },
+    {
+        # Intra-paper ambiguous — chunks 8 and 10 both discuss ViT
+        # patches; chunk 10 is the one that mentions the LINEAR
+        # PROJECTION on flattened pixels.
+        "query": "How are patch embeddings created from flattened pixel values via a learned linear projection?",
+        "expected_chunk_id": 10,
+    },
+    {
+        # Paraphrase — zero literal keyword overlap with chunk 6
+        # (next-sentence-prediction). Under the keyword-basis
+        # embedding this is expected to miss; under real
+        # text-embedding-3-small the semantic similarity should be
+        # high enough to surface chunk 6.
+        "query": "What secondary objective trains the model to recognise consecutive sentences?",
+        "expected_chunk_id": 6,
+    },
 ]

@@ -252,6 +252,136 @@ class TestRetrieve:
         """Whitespace-only queries skip the embedding call entirely."""
         assert rag_service.retrieve(db_session, query="   ") == []
 
+    def test_retrieve_excludes_non_ready_embedding_status(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r2.md #1 — only chunks with embedding_status='ready'
+        come back from retrieve(). A chunk with `pending` or `failed`
+        status must be excluded even when its embedding row exists in
+        `chunk_embeddings` and is nearest in distance space.
+        """
+        # Build two papers, two chunks each — one chunk per paper has
+        # the better (closer) vector. We'll mark one of the "best"
+        # chunks as pending and confirm retrieve() falls back to the
+        # other "ready" chunks rather than surfacing the pending one.
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "PS", "source": "upload", "file_path": "/tmp/ps.pdf"},
+            ["ready-chunk-text", "pending-chunk-text"],
+        )
+        ready_chunk, pending_chunk = paper.chunks
+        # Flip the second chunk to pending — the vec0 row still
+        # exists so the MATCH happily ranks it; the JOIN filter is the
+        # only guard.
+        pending_chunk.embedding_status = "pending"
+        db_session.commit()
+
+        v_query = [0.5 / (1536**0.5)] * 1536
+        # Identical vectors — vec0 returns both at the same distance;
+        # the JOIN-side predicate decides which one the caller sees.
+        _insert_chunk_vectors(
+            db_session,
+            [(ready_chunk.id, v_query), (pending_chunk.id, v_query)],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(db_session, query="x", top_k=5)
+        returned_ids = [r.chunk_id for r in results]
+        assert pending_chunk.id not in returned_ids, (
+            "retrieve() returned a chunk whose embedding_status='pending'"
+        )
+        assert ready_chunk.id in returned_ids
+
+    def test_retrieve_excludes_failed_embedding_status(
+        self, db_session, monkeypatch
+    ):
+        """Sibling test — same invariant for embedding_status='failed'."""
+        paper = _make_paper_with_chunks(
+            db_session,
+            {"title": "PF", "source": "upload", "file_path": "/tmp/pf.pdf"},
+            ["ready-1", "failed-1"],
+        )
+        ready_chunk, failed_chunk = paper.chunks
+        failed_chunk.embedding_status = "failed"
+        db_session.commit()
+
+        v_query = [0.5 / (1536**0.5)] * 1536
+        _insert_chunk_vectors(
+            db_session,
+            [(ready_chunk.id, v_query), (failed_chunk.id, v_query)],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_query]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(db_session, query="x", top_k=5)
+        returned_ids = [r.chunk_id for r in results]
+        assert failed_chunk.id not in returned_ids
+        assert ready_chunk.id in returned_ids
+
+    def test_retrieve_paper_id_overfetch_pulls_enough_chunks(
+        self, db_session, monkeypatch
+    ):
+        """CRITIQUE-r2.md #8 — the PAPER_ID_OVERFETCH_MULTIPLIER must be
+        large enough that asking for `top_k=k` with a `paper_id` filter
+        returns the paper's nearest `k` chunks, even when many
+        unrelated chunks rank closer in global distance space.
+
+        Setup: 1 target paper with 3 chunks (each at moderate distance
+        from the query) and 1 distractor paper with N chunks all
+        closer to the query than the target's chunks. If the over-
+        fetch multiplier is too small, the SQL ``LIMIT top_k`` after
+        JOIN-filter would return fewer than 3 target chunks.
+        """
+        target = _make_paper_with_chunks(
+            db_session,
+            {"title": "Target", "source": "upload", "file_path": "/tmp/t.pdf"},
+            [f"target-{i}" for i in range(3)],
+        )
+        # 25 distractor chunks — enough that without overfetch the
+        # post-JOIN filter would starve the target paper out.
+        distractor = _make_paper_with_chunks(
+            db_session,
+            {
+                "title": "Distractor",
+                "source": "upload",
+                "file_path": "/tmp/d.pdf",
+            },
+            [f"distractor-{i}" for i in range(25)],
+        )
+        v_close = [1.0 / (1536**0.5)] * 1536  # closer to query
+        v_far = [0.5 / (1536**0.5)] * 1536  # target chunks: farther
+        _insert_chunk_vectors(
+            db_session,
+            [(c.id, v_far) for c in target.chunks]
+            + [(c.id, v_close) for c in distractor.chunks],
+        )
+
+        fake = MagicMock()
+        fake.embed.return_value = [v_close]
+        monkeypatch.setattr(
+            "backend.services.rag_service.EmbeddingInterface",
+            lambda **_kwargs: fake,
+        )
+
+        results = rag_service.retrieve(
+            db_session, query="x", paper_id=target.id, top_k=3
+        )
+        # All three target chunks come back despite the distractor
+        # paper's 25 closer chunks — the over-fetch did its job.
+        assert len(results) == 3
+        assert all(r.paper_id == target.id for r in results)
+
 
 # ---------- query orchestration ----------
 

@@ -66,17 +66,35 @@ export default function ReviewPage() {
   // ExplainPanel can scope RAG retrieval to that Paper. Best-effort:
   // a failure (no Paper exists yet, network blip) leaves paperId
   // null and the panel falls back to cross-library mode.
+  //
+  // CRITIQUE-r2.md #3 — paginate through pages until either the match
+  // is found or `PAPER_BRIDGE_PAGE_CAP` is hit. The cap defends
+  // against pathological libraries (>10000 papers) without hanging
+  // the page. If the cap is reached without a match, paperId stays
+  // null (cross-library fallback) — same fallback behaviour as before,
+  // but now the boundary is 10000 papers rather than 200. A dedicated
+  // `GET /papers?source_session_id=:id` endpoint would be O(1)
+  // server-side; that's a v1.5 backend production-delta.
   const { data: linkedPaperId } = useQuery({
     queryKey: ['session-paper', sessionId],
     queryFn: async (): Promise<number | null> => {
-      const resp = await papersApi.list({ page: 1, page_size: 200 });
-      const items = (resp.data?.items ?? []) as Array<{
-        id: number;
-        source_session_id: number | null;
-      }>;
       const sid = Number(sessionId);
-      const match = items.find((p) => p.source_session_id === sid);
-      return match?.id ?? null;
+      const PAGE_SIZE = 200;
+      const PAPER_BRIDGE_PAGE_CAP = 50; // 50 × 200 = 10000 papers
+      for (let page = 1; page <= PAPER_BRIDGE_PAGE_CAP; page += 1) {
+        const resp = await papersApi.list({ page, page_size: PAGE_SIZE });
+        const items = (resp.data?.items ?? []) as Array<{
+          id: number;
+          source_session_id: number | null;
+        }>;
+        const total = (resp.data?.total ?? 0) as number;
+        const match = items.find((p) => p.source_session_id === sid);
+        if (match) return match.id;
+        // Stop when we've seen every paper or the page came back empty.
+        if (items.length === 0) return null;
+        if (page * PAGE_SIZE >= total) return null;
+      }
+      return null;
     },
     enabled: session?.status !== 'processing',
     // The session-to-paper binding doesn't change while we're on the

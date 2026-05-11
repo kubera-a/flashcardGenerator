@@ -5,6 +5,7 @@ Handles extraction and preprocessing of text from PDF documents.
 """
 
 import logging
+import re
 from pathlib import Path
 
 import PyPDF2
@@ -143,9 +144,7 @@ class PDFProcessor:
         # tolerates pdfminer's occasional triple-newline (varies by
         # extractor + PDF). `re.split` with `\n\s*\n+` collapses
         # blank-with-spaces lines too.
-        import re as _re
-
-        paragraphs = _re.split(r"\n\s*\n+", text)
+        paragraphs = re.split(r"\n\s*\n+", text)
         cleaned_paragraphs: list[str] = []
         for para in paragraphs:
             # Per-line filter: drop pure-digit lines (page numbers) and
